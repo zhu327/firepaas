@@ -150,15 +150,21 @@ type DeleteMachine struct {
 	DropCredential func()
 }
 
-// RunDeleteMachine preserves completion/prune/fence ordering under the machine
-// lock. Effect is also responsible for mapping NotFound and dropping its stale
-// credential, matching the historical exceptional path.
+// RunDeleteMachine serializes delete under the machine lock, advances the
+// generation fence before persisting ledger completion (matching create,
+// lifecycle, replacement, and copy), and heals any prior completion record
+// whose fence advance did not reach disk before a crash.
 func RunDeleteMachine(p *Protocol, op DeleteMachine) (bool, error) {
-	if _, ok, err := p.ledger.Check(op.OperationID, op.RequestHash); err != nil || ok {
-		return ok, err
-	}
 	unlock := p.fences.LockMachine(op.MachineID)
 	defer unlock()
+	if _, ok, err := p.ledger.Check(op.OperationID, op.RequestHash); err != nil {
+		return false, err
+	} else if ok {
+		if err := p.fences.Advance(op.MachineID, op.Generation, op.ExecutionID); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
 	if err := p.fences.Check(op.MachineID, op.Generation); err != nil {
 		return false, err
 	}
@@ -168,6 +174,9 @@ func RunDeleteMachine(p *Protocol, op DeleteMachine) (bool, error) {
 	if op.DropCredential != nil {
 		op.DropCredential()
 	}
+	if err := p.fences.Advance(op.MachineID, op.Generation, op.ExecutionID); err != nil {
+		return false, err
+	}
 	if err := p.ledger.Put(op.OperationID, op.MachineID, op.RequestHash, []byte(`{}`)); err != nil {
 		return false, err
 	}
@@ -175,9 +184,6 @@ func RunDeleteMachine(p *Protocol, op DeleteMachine) (bool, error) {
 		// prune 失败不阻断 delete 语义：冗余的去重/fence 记录由保留窗口 GC 兜底。
 		slog.Warn("ledger prune after delete failed; stale records linger until retention gc",
 			"machine_id", op.MachineID, "operation_id", op.OperationID, "error", err)
-	}
-	if err := p.fences.Advance(op.MachineID, op.Generation, op.ExecutionID); err != nil {
-		return false, err
 	}
 	return false, nil
 }

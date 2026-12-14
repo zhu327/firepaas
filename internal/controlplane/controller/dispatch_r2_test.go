@@ -437,3 +437,91 @@ func TestProcessCreateDeletedMachineSuperseded(t *testing.T) {
 		t.Fatalf("op status = %q (err=%q), want SUPERSEDED", status, errText)
 	}
 }
+
+// fenced create 派发：op 的 (execution, generation) 已落后于 machine 当前 fence
+// 时，processCreate 置 SUPERSEDED 终态且零 placement/RPC（与 lifecycle 对称）。
+func TestProcessCreateFenceDriftSuperseded(t *testing.T) {
+	s, _ := testPGStore(t)
+	ctx := context.Background()
+	sfx := fmt.Sprint(os.Getpid())
+	project := "t-crfence-p" + sfx
+	appID := "t-crfence-app" + sfx
+	machineID := "t-crfence-m" + sfx
+	opID := "t-crfence-op" + sfx
+	seedR2App(t, s, ctx, project, appID)
+	insertR2Machine(t, s, ctx, appID, machineID, "dep-crfence"+sfx, "e2-"+sfx, 2, "node-new")
+	req := fmt.Sprintf(`{"machine_id":%q,"operation_id":%q,"generation":1,"spec":{"execution_id":"e1-%s"}}`,
+		machineID, opID, sfx)
+	insertR2OpInFlight(t, s, ctx, project, opID, machineID, "e1-"+sfx, 1, "create", []byte(req))
+
+	nm, err := nodemanager.New(nodemanager.Config{NomadAddr: "http://127.0.0.1:9"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nm.Close()
+	c := &Controller{
+		store: s, nodes: nm, metrics: metrics.New(),
+		cfg: Config{AgentRPCTimeout: 100 * time.Millisecond},
+	}
+	op := store.Operation{
+		ID: opID, ProjectID: project, MachineID: machineID,
+		ExecutionID: "e1-" + sfx, Generation: 1, Kind: "create",
+		Request: []byte(req),
+	}
+	if err := c.processCreate(ctx, op); err != nil {
+		t.Fatalf("stale create must converge as SUPERSEDED without RPC, got error: %v", err)
+	}
+	if status, errText := opStatus(t, s, ctx, opID); status != "SUPERSEDED" {
+		t.Fatalf("op status = %q (err=%q), want SUPERSEDED", status, errText)
+	}
+	m, err := s.GetMachine(ctx, machineID)
+	if err != nil || m == nil {
+		t.Fatalf("machine lost: %v", err)
+	}
+	if m.CurrentExecutionID != "e2-"+sfx || m.Generation != 2 || m.NodeID != "node-new" {
+		t.Fatalf("machine fence altered: exec=%q gen=%d node=%q", m.CurrentExecutionID, m.Generation, m.NodeID)
+	}
+}
+
+// create/lifecycle 落账 CAS：RPC 期间机器换代时 recordObservedOrSupersede 丢弃
+// 旧代观测并把 op 收敛为 SUPERSEDED（不误记 SUCCEEDED）。
+func TestRecordObservedOrSupersede(t *testing.T) {
+	s, _ := testPGStore(t)
+	ctx := context.Background()
+	sfx := fmt.Sprint(os.Getpid())
+	project := "t-crcas-p" + sfx
+	appID := "t-crcas-app" + sfx
+	machineID := "t-crcas-m" + sfx
+	staleOpID := "t-crcas-stale-" + sfx
+	liveOpID := "t-crcas-live-" + sfx
+	seedR2App(t, s, ctx, project, appID)
+	insertR2Machine(t, s, ctx, appID, machineID, "dep-crcas"+sfx, "e2-"+sfx, 2, "node-new")
+	insertR2OpInFlight(t, s, ctx, project, staleOpID, machineID, "e1-"+sfx, 1, "create", []byte(`{}`))
+	insertR2OpInFlight(t, s, ctx, project, liveOpID, machineID, "e2-"+sfx, 2, "create", []byte(`{}`))
+
+	c := &Controller{store: s, metrics: metrics.New()}
+	okCAS, err := c.recordObservedOrSupersede(ctx, store.Operation{
+		ID: staleOpID, MachineID: machineID, ExecutionID: "e1-" + sfx, Generation: 1, Kind: "create",
+	}, "node-old", "RUNNING", "10.0.0.9", "READY")
+	if err != nil || okCAS {
+		t.Fatalf("stale CAS: okCAS=%v err=%v, want false/nil", okCAS, err)
+	}
+	if status, errText := opStatus(t, s, ctx, staleOpID); status != "SUPERSEDED" {
+		t.Fatalf("stale op status = %q (err=%q), want SUPERSEDED", status, errText)
+	}
+	m, err := s.GetMachine(ctx, machineID)
+	if err != nil || m == nil || m.NodeID != "node-new" || m.ObservedState != "" {
+		t.Fatalf("stale CAS mutated machine: %+v err=%v", m, err)
+	}
+
+	okCAS, err = c.recordObservedOrSupersede(ctx, store.Operation{
+		ID: liveOpID, MachineID: machineID, ExecutionID: "e2-" + sfx, Generation: 2, Kind: "create",
+	}, "node-new", "RUNNING", "10.0.0.2", "READY")
+	if err != nil || !okCAS {
+		t.Fatalf("live CAS: okCAS=%v err=%v, want true/nil", okCAS, err)
+	}
+	m, err = s.GetMachine(ctx, machineID)
+	if err != nil || m == nil || m.ObservedState != "RUNNING" || m.ObservedSlotIP != "10.0.0.2" {
+		t.Fatalf("live CAS did not update machine: %+v err=%v", m, err)
+	}
+}

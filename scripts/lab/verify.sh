@@ -18,7 +18,7 @@
 #   - 任一步 FAIL 立即退出 1；每步结果同时落盘 /var/lib/firepaas-p0/verify/。
 #   - 脚本头元数据（LAYER/PREREQ/DESTRUCTIVE/FROZEN）是本入口的调度依据。
 #   - l2/l3 需要 root 与 FIREPAAS_MESH=eastwest（l3）；缺失即前置失败，不伪造 PASS。
-set -uo pipefail
+set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUN_DIR="/var/lib/firepaas-p0/verify"
@@ -42,6 +42,11 @@ now() { date +%H:%M:%S; }
 log() { echo "[verify $(now)] $*" | tee -a "$LOG"; }
 
 TOTAL=0; FAILED=0
+abort_verify() {
+  log "==== 汇总（提前终止）：steps=$TOTAL failed=$FAILED ===="
+  exit 1
+}
+
 run_step() { # run_step <描述> <命令...>
   local desc="$1"; shift
   TOTAL=$((TOTAL + 1))
@@ -52,7 +57,7 @@ run_step() { # run_step <描述> <命令...>
   fi
   FAILED=$((FAILED + 1))
   log "  FAIL: $desc (详见 $LOG)"
-  return 1
+  abort_verify
 }
 
 sudo_run() { # lab 脚本大多需要 root 与显式 env（sudo 默认剥环境）。
@@ -74,7 +79,7 @@ preflight() { # preflight <描述> <检查命令...>
   fi
   log "PRECHECK FAIL: $desc — 终止（不伪造 PASS）"
   FAILED=$((FAILED + 1)); TOTAL=$((TOTAL + 1))
-  return 1
+  abort_verify
 }
 
 case "$LAYER" in
@@ -95,21 +100,20 @@ case "$LAYER" in
     # 节点 ID 从 mesh 成员派生（不依赖外部注入；stage1 需 NODE_A）。
     if [ -z "${FABRIC_SPIKE_NODE_A:-}" ]; then
       nodes=$(docker exec dev-postgres-1 psql -U firepaas -d firepaas -tAc \
-        "SELECT node_id FROM wg_peers WHERE node_id<>'edge-hub' ORDER BY node_id" 2>/dev/null | tr '\n' ' ')
-      FABRIC_SPIKE_NODE_A=$(echo $nodes | awk '{print $1}')
-      FABRIC_SPIKE_NODE_B=$(echo $nodes | awk '{print $2}')
+        "SELECT node_id FROM wg_peers WHERE node_id<>'edge-hub' ORDER BY node_id" 2>/dev/null | tr '\n' ' ' || true)
+      FABRIC_SPIKE_NODE_A=$(awk '{print $1}' <<<"$nodes")
+      FABRIC_SPIKE_NODE_B=$(awk '{print $2}' <<<"$nodes")
       export FABRIC_SPIKE_NODE_A FABRIC_SPIKE_NODE_B
     fi
     if [ -z "${FABRIC_SPIKE_NODE_A:-}" ]; then
       log "PRECHECK FAIL: wg_peers 无节点（mesh 未起）"
       TOTAL=$((TOTAL+1)); FAILED=$((FAILED+1))
-      log "==== 汇总（提前终止）：steps=$TOTAL failed=$FAILED ===="
-      exit 1
+      abort_verify
     fi
     log "fabric 节点：A=${FABRIC_SPIKE_NODE_A:0:8} B=${FABRIC_SPIKE_NODE_B:0:8}"
     # stage2/3 前置：API token（实验室约定路径）与镜像引用（本地 registry tag）。
     [ -n "${FABRIC_SPIKE_API_TOKEN:-}" ] || FABRIC_SPIKE_API_TOKEN="$(cat /tmp/fabric-api-token 2>/dev/null || true)"
-    [ -n "${FABRIC_SPIKE_API_TOKEN:-}" ] || { log "PRECHECK FAIL: FABRIC_SPIKE_API_TOKEN 未设置且 /tmp/fabric-api-token 不存在"; TOTAL=$((TOTAL+1)); FAILED=$((FAILED+1)); log "==== 汇总（提前终止）：steps=$TOTAL failed=$FAILED ===="; exit 1; }
+    [ -n "${FABRIC_SPIKE_API_TOKEN:-}" ] || { log "PRECHECK FAIL: FABRIC_SPIKE_API_TOKEN 未设置且 /tmp/fabric-api-token 不存在"; TOTAL=$((TOTAL+1)); FAILED=$((FAILED+1)); abort_verify; }
     export FABRIC_SPIKE_API_TOKEN
     export FABRIC_SPIKE_IMAGE_REF="${FABRIC_SPIKE_IMAGE_REF:-127.0.0.1:5000/firepaas/ontime:1}"
     run_step "spike 前置门禁（check-only）" sudo_run bash "$HERE/e2e-fabric-spike.sh" --check-only

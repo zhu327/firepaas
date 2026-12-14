@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"strings"
@@ -59,4 +60,39 @@ func TestPrintWritesMultilineProtoJSON(t *testing.T) {
 	if strings.Contains(got, "serviceCommit") {
 		t.Fatalf("zero-value fields must be omitted: %q", got)
 	}
+}
+
+func TestDialCredentialsFailClosed(t *testing.T) {
+	t.Run("missing TLS material fails closed by default", func(t *testing.T) {
+		var warn bytes.Buffer
+		creds, err := dialCredentials("", "", "", false, &warn)
+		if err == nil || creds != nil {
+			t.Fatalf("expected error without TLS material, got creds=%v err=%v", creds, err)
+		}
+		if !strings.Contains(err.Error(), "FIREPAAS_AGENT_TLS_CERT/KEY/CA") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("partial TLS material fails even if insecure allowed", func(t *testing.T) {
+		var warn bytes.Buffer
+		creds, err := dialCredentials("/tmp/cert.pem", "", "", true, &warn)
+		if err == nil || creds != nil {
+			t.Fatalf("expected error for partial TLS material, got creds=%v err=%v", creds, err)
+		}
+		if !strings.Contains(err.Error(), "set together") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("explicit insecure dev emits warning and allows plaintext", func(t *testing.T) {
+		var warn bytes.Buffer
+		creds, err := dialCredentials("", "", "", true, &warn)
+		if err != nil || creds == nil {
+			t.Fatalf("expected insecure creds, got creds=%v err=%v", creds, err)
+		}
+		if !strings.Contains(warn.String(), "WARNING") {
+			t.Fatalf("expected stderr warning, got %q", warn.String())
+		}
+	})
 }

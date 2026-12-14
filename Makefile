@@ -56,7 +56,7 @@ ebpf: ## 重新生成 eBPF 对象（bpfel.o 提交仓库；需要 clang + libbpf
 	# bpf2go 版本必须与仓库生成物一致：v0.18.0 输出 <stem>_<target>_bpfel.go；
 	# 未 pin 的旧版会把文件改名成 <stem>_bpfel_<target>.go 并造成双份符号。
 	cd internal/agent/network/ebpf && GOPACKAGE=ebpf go run github.com/cilium/ebpf/cmd/bpf2go@v0.18.0 -cc clang -cflags "-O2 -Wall -Werror -D__TARGET_ARCH_x86" -target amd64 tc bpf/tc.c -- -I bpf
-	@echo "generated: shared/gen/agent/v1/*.pb.go"
+	@echo "generated: internal/agent/network/ebpf/tc_x86_bpfel.{go,o}"
 
 sim: ## M2.6 调度仿真：10 万次放置断言（过滤先于打分/硬准入/反亲和/失联排除）
 	go run ./tools/sim -n 100000

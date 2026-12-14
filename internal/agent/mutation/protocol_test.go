@@ -582,3 +582,69 @@ func TestExecTombstoneNonReattachable(t *testing.T) {
 		t.Fatal(ok, err)
 	}
 }
+
+func TestDeleteFenceAdvanceOrderingAndReplayHeal(t *testing.T) {
+	t.Run("advance failure does not complete ledger", func(t *testing.T) {
+		p, _, fp := openProtocol(t)
+		id := Identity{OperationID: "del-adv-fail", MachineID: "m", ExecutionID: "e", Generation: 4, RequestHash: "h"}
+		effectCalls := 0
+		_, err := RunDeleteMachine(p, DeleteMachine{
+			Identity: id,
+			Effect: func() error {
+				effectCalls++
+				// 破坏 fences 路径模拟 Advance 落盘失败。
+				_ = os.Remove(fp)
+				return os.Mkdir(fp, 0o700)
+			},
+		})
+		if err == nil {
+			t.Fatal("expected fence advance error, got nil")
+		}
+		if _, complete, checkErr := p.ledger.Check(id.OperationID, id.RequestHash); checkErr != nil || complete {
+			t.Fatalf("ledger must not complete when fence advance fails: complete=%v err=%v", complete, checkErr)
+		}
+		// 恢复 fences 路径后重放必须推进高水位并完成。
+		if err := os.Remove(fp); err != nil {
+			t.Fatal(err)
+		}
+		replayed, err := RunDeleteMachine(p, DeleteMachine{
+			Identity: id,
+			Effect: func() error {
+				effectCalls++
+				return nil
+			},
+		})
+		if err != nil || replayed || effectCalls != 2 {
+			t.Fatalf("retry after advance failure: replayed=%v calls=%d err=%v", replayed, effectCalls, err)
+		}
+		if err := p.fences.Check("m", 3); !errors.Is(err, ErrStale) {
+			t.Fatalf("stale generation must be rejected after delete: %v", err)
+		}
+	})
+
+	t.Run("completed replay heals unadvanced fence without rerunning effect", func(t *testing.T) {
+		p, _, fp := openProtocol(t)
+		id := Identity{OperationID: "del-legacy-gap", MachineID: "m", ExecutionID: "e", Generation: 5, RequestHash: "h"}
+		// 构造历史崩溃窗状态：ledger 已记录完成，但 fence 仍停在低水位。
+		if err := p.ledger.Put(id.OperationID, id.MachineID, id.RequestHash, []byte(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+		replayed, err := RunDeleteMachine(p, DeleteMachine{
+			Identity: id,
+			Effect: func() error {
+				t.Fatal("completed replay must not rerun delete effect")
+				return nil
+			},
+		})
+		if err != nil || !replayed {
+			t.Fatalf("replay heal: replayed=%v err=%v", replayed, err)
+		}
+		reopened, err := state.OpenFences(fp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reopened.Check("m", 4); !errors.Is(err, ErrStale) {
+			t.Fatalf("healed fence must durably reject stale generation: %v", err)
+		}
+	})
+}

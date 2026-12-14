@@ -4,14 +4,17 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/zhu327/firepaas/internal/security/mtls"
 	pb "github.com/zhu327/firepaas/shared/gen/agent/v1"
+	"github.com/zhu327/firepaas/shared/pkg/env"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -82,24 +85,17 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	var opts []grpc.DialOption
-	certFile, keyFile, caFile := os.Getenv(
-		"FIREPAAS_AGENT_TLS_CERT",
-	), os.Getenv(
-		"FIREPAAS_AGENT_TLS_KEY",
-	), os.Getenv(
-		"FIREPAAS_AGENT_TLS_CA",
+	creds, err := dialCredentials(
+		os.Getenv("FIREPAAS_AGENT_TLS_CERT"),
+		os.Getenv("FIREPAAS_AGENT_TLS_KEY"),
+		os.Getenv("FIREPAAS_AGENT_TLS_CA"),
+		env.Bool("FIREPAAS_ALLOW_INSECURE_DEV", false) || env.Bool("FIREPAAS_AGENT_TLS_ALLOW_INSECURE", false),
+		os.Stderr,
 	)
-	if certFile != "" && keyFile != "" && caFile != "" {
-		tlsConf, err := mtls.ClientConfig(certFile, keyFile, caFile, "agentd")
-		if err != nil {
-			fatal(err)
-		}
-		opts = append(opts, grpc.WithTransportCredentials(credentials.NewTLS(tlsConf)))
-	} else {
-		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		fatal(err)
 	}
-	conn, err := grpc.NewClient(*addr, opts...)
+	conn, err := grpc.NewClient(*addr, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		fatal(err)
 	}
@@ -216,4 +212,31 @@ func fatal(err error) {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: agentctl [-addr 127.0.0.1:5108] <info|create|list|delete> [flags]")
+}
+
+// dialCredentials enforces fail-closed mTLS by default (matching agentd/edge).
+// Plaintext gRPC is only allowed when no TLS material is provided AND an
+// explicit local-dev insecure flag is set.
+func dialCredentials(
+	certFile, keyFile, caFile string,
+	allowInsecure bool,
+	warn io.Writer,
+) (credentials.TransportCredentials, error) {
+	if certFile == "" && keyFile == "" && caFile == "" {
+		if allowInsecure {
+			if warn != nil {
+				fmt.Fprintln(warn, "agentctl: WARNING: insecure plaintext gRPC enabled (dev only); configure FIREPAAS_AGENT_TLS_CERT/KEY/CA for production")
+			}
+			return insecure.NewCredentials(), nil
+		}
+		return nil, errors.New("agent mTLS required: set FIREPAAS_AGENT_TLS_CERT/KEY/CA (or FIREPAAS_ALLOW_INSECURE_DEV=true for local dev only)")
+	}
+	if certFile == "" || keyFile == "" || caFile == "" {
+		return nil, errors.New("FIREPAAS_AGENT_TLS_CERT/KEY/CA must be set together")
+	}
+	tlsConf, err := mtls.ClientConfig(certFile, keyFile, caFile, "agentd")
+	if err != nil {
+		return nil, err
+	}
+	return credentials.NewTLS(tlsConf), nil
 }

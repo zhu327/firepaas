@@ -13,6 +13,7 @@ cd "$ROOT_DIR"
 "$NOMAD_BIN" fmt -check iac/nomad
 "$NOMAD_BIN" job validate -var-file=iac/nomad/ci/agent.vars.hcl iac/nomad/agent.hcl
 "$NOMAD_BIN" job validate iac/nomad/agentd-single.hcl
+"$NOMAD_BIN" job validate iac/nomad/agentd-fabric-dual.hcl
 "$NOMAD_BIN" job validate \
   -var="repo_root=/tmp/firepaas" -var="lab_bin=/tmp/firepaas-lab-bin" \
   iac/nomad/hypeman-p0.hcl

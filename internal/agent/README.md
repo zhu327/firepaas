@@ -62,16 +62,9 @@ internal/agent/mutation/    # typed fenced-mutation protocol（post-effect/recov
   授权半边；2026-09 补齐证书热重载与到期指标/告警，per-node 身份、吊销与
   完整矩阵仍为延期项，见 ADR-0006 后果更新）。
 
-## M0.4 spike 状态(2026-08-25,运行 PASS)
+## M0.4 spike 历史结论（已退役）
 
-`cmd/m0-spike` 不经 HTTP API,直接 import hypeman lib 实际执行 Create/List/Delete:
-
-```bash
-sudo env CONFIG_PATH=scripts/lab/hypeman-p0.yaml HYPEMAN_DOCKER_HUB_MIRROR=docker.m.daocloud.io \
-  go run ./cmd/m0-spike -image docker.io/library/nginx:alpine
-```
-
-已验证的耦合点(全部需要在运行验证后回填结论):
+早期原型 `cmd/m0-spike` 已随 M1 `cmd/agentd` 落地而移除；当前单机冒烟与实验室验证入口见 `scripts/lab/smoke-p0.sh` 与 `scripts/lab/README.md`。当年验证的 hypeman 边界耦合结论保留如下：
 
 1. `lib/instances.Manager` 与 `lib/images.Manager` 都是**已导出的稳定接口**,
    Create/List/Get/Delete/Stop/Start/Standby/Restore/Snapshot/Fork 齐全,agent 只需包

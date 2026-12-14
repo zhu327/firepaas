@@ -199,15 +199,7 @@ func (c *Controller) processLifecycle(ctx context.Context, op store.Operation) e
 		return nil
 	}
 	exec, gen := op.ExecutionID, op.Generation
-	if m.CurrentExecutionID != exec || m.Generation != gen {
-		c.metrics.Inc("firepaas_operations_total",
-			map[string]string{"kind": op.Kind, "result": "superseded"}, 1)
-		slog.Warn("lifecycle op superseded by fence drift",
-			"operation_id", op.ID, "kind", op.Kind, "machine_id", op.MachineID,
-			"op_execution", exec, "op_generation", gen,
-			"current_execution", m.CurrentExecutionID, "current_generation", m.Generation)
-		_ = c.store.CompleteOperation(ctx, op.ID, "SUPERSEDED", nil,
-			"machine fence moved past this operation (no dispatch)")
+	if c.supersedeIfFenceDrift(ctx, op, m) {
 		return nil
 	}
 
@@ -257,27 +249,63 @@ func (c *Controller) processLifecycle(ctx context.Context, op store.Operation) e
 	case pb.MachineState_RUNNING:
 		want = "RUNNING"
 	}
-	okCAS, err := c.store.UpdateMachineObservedWithFenceCAS(ctx, op.MachineID, m.NodeID,
-		exec, gen, want, m.ObservedSlotIP, m.ObservedReadiness)
+	okCAS, err := c.recordObservedOrSupersede(ctx, op, m.NodeID, want, m.ObservedSlotIP, m.ObservedReadiness)
 	if err != nil {
 		return err
 	}
 	if !okCAS {
-		// RPC 与落账之间机器换代（fence 漂移）：绝不记 SUCCEEDED。RPC 已
-		// 对旧代执行完毕，按 SUPERSEDED 收敛；新代的观测由 syncObserved 接管。
-		c.metrics.Inc("firepaas_operations_total",
-			map[string]string{"kind": op.Kind, "result": "superseded"}, 1)
-		slog.Warn("lifecycle op result discarded by fence CAS",
-			"operation_id", op.ID, "kind", op.Kind, "machine_id", op.MachineID,
-			"op_execution", exec, "op_generation", gen)
-		_ = c.store.CompleteOperation(ctx, op.ID, "SUPERSEDED", nil,
-			"machine fence drifted during dispatch; result discarded")
 		return nil
 	}
 	result, _ := protojson.Marshal(pbm)
 	c.metrics.Inc("firepaas_operations_total",
 		map[string]string{"kind": op.Kind, "result": "succeeded"}, 1)
 	return c.store.CompleteOperation(ctx, op.ID, "SUCCEEDED", result, "")
+}
+
+// supersedeIfFenceDrift checks whether the machine's current (execution_id,
+// generation) has moved past op. When drifted, it marks op SUPERSEDED so
+// create and lifecycle operations share the same pre-dispatch fence rule.
+func (c *Controller) supersedeIfFenceDrift(ctx context.Context, op store.Operation, m *store.Machine) bool {
+	if m.CurrentExecutionID == op.ExecutionID && m.Generation == op.Generation {
+		return false
+	}
+	c.metrics.Inc("firepaas_operations_total",
+		map[string]string{"kind": op.Kind, "result": "superseded"}, 1)
+	slog.Warn("op superseded by fence drift",
+		"operation_id", op.ID, "kind", op.Kind, "machine_id", op.MachineID,
+		"op_execution", op.ExecutionID, "op_generation", op.Generation,
+		"current_execution", m.CurrentExecutionID, "current_generation", m.Generation)
+	_ = c.store.CompleteOperation(ctx, op.ID, "SUPERSEDED", nil,
+		"machine fence moved past this operation (no dispatch)")
+	return true
+}
+
+// recordObservedOrSupersede writes observed state using (execution_id,
+// generation) CAS. If the machine rotated during dispatch (okCAS=false), the
+// result is discarded and the operation completes as SUPERSEDED instead of
+// SUCCEEDED.
+func (c *Controller) recordObservedOrSupersede(
+	ctx context.Context,
+	op store.Operation,
+	nodeID, state, slotIP, readiness string,
+) (bool, error) {
+	okCAS, err := c.store.UpdateMachineObservedWithFenceCAS(ctx, op.MachineID, nodeID,
+		op.ExecutionID, op.Generation, state, slotIP, readiness)
+	if err != nil {
+		return false, err
+	}
+	if !okCAS {
+		c.metrics.Inc("firepaas_operations_total",
+			map[string]string{"kind": op.Kind, "result": "superseded"}, 1)
+		slog.Warn("op result discarded by fence CAS",
+			"operation_id", op.ID, "kind", op.Kind, "machine_id", op.MachineID,
+			"op_execution", op.ExecutionID, "op_generation", op.Generation,
+			"node_id", nodeID)
+		_ = c.store.CompleteOperation(ctx, op.ID, "SUPERSEDED", nil,
+			"machine fence drifted during dispatch; result discarded")
+		return false, nil
+	}
+	return true, nil
 }
 
 func (c *Controller) processOperation(ctx context.Context, op store.Operation) error {
@@ -345,19 +373,24 @@ func (c *Controller) processCreate(ctx context.Context, op store.Operation) erro
 		return err
 	}
 
-	// 验收修复（2026-09-11）：已删机器的存量 create 必须终态收敛，不能
-	// 无限重试。app 删除入队 delete 后，旧 create 仍 PENDING；无此守卫它们
-	// 每次派发都走 placement→agent（健康环境白白起 VM 再删；异常环境永久
-	// poison 挤占派发队头）。复活通道换新 execution 并回写 desired=CREATED，
-	// 不命中此分支；终态用 SUPERSEDED（FAILED 会被 resurrectFailed 复活）。
-	if m, err := c.store.GetMachine(ctx, op.MachineID); err != nil {
+	// 验收修复（2026-09-11）：已删机器或已换代（fence 漂移）的存量 create 必须
+	// 终态收敛，不能继续走 placement→agent。复活通道换新 execution 并回写
+	// desired=CREATED，不命中此分支；终态用 SUPERSEDED（FAILED 会被
+	// resurrectFailed 复活）。
+	m, err := c.store.GetMachine(ctx, op.MachineID)
+	if err != nil {
 		return err // PG 抖动：requeue 重试（不能误判终态）
-	} else if m == nil {
+	}
+	if m == nil {
 		_ = c.store.CompleteOperation(ctx, op.ID, "FAILED", nil, "machine gone")
 		return nil
-	} else if m.DesiredState == "DELETED" {
+	}
+	if m.DesiredState == "DELETED" {
 		_ = c.store.CompleteOperation(ctx, op.ID, "SUPERSEDED", nil,
 			"machine deleted; dropping stale create (no dispatch)")
+		return nil
+	}
+	if c.supersedeIfFenceDrift(ctx, op, m) {
 		return nil
 	}
 
@@ -388,47 +421,56 @@ func (c *Controller) processCreate(ctx context.Context, op store.Operation) erro
 
 	// R8：ACK 丢失补账。普通 create 可由 execution-bound RUNNING 证明成功；
 	// secret create 还必须有同绑定且已 DELIVERED/ACKED 的 lease，不能仅凭 VM
-	// 运行态把“不确定是否投递”误判为成功。
-	if m, err := c.store.GetMachine(ctx, op.MachineID); err == nil && m != nil &&
-		m.CurrentExecutionID == op.ExecutionID && m.ObservedState == "RUNNING" {
-		secretCreate := false
-		if req.Spec.GetDeploymentId() != "" {
-			if dep, depErr := c.store.GetDeployment(ctx, req.Spec.GetDeploymentId()); depErr != nil {
-				return fmt.Errorf("load deployment for create recovery: %w", depErr)
-			} else if dep == nil {
-				return fmt.Errorf("load deployment for create recovery: deployment %s not found", req.Spec.GetDeploymentId())
-			} else {
-				secretCreate = len(dep.SecretRefs) != 0
+	// 运行态把“不确定是否投递”误判为成功。此处重新读库以拿到最新 fence 与观测。
+	if fresh, err := c.store.GetMachine(ctx, op.MachineID); err == nil && fresh != nil {
+		if fresh.DesiredState == "DELETED" {
+			_ = c.store.CompleteOperation(ctx, op.ID, "SUPERSEDED", nil,
+				"machine deleted; dropping stale create (no dispatch)")
+			return nil
+		}
+		if c.supersedeIfFenceDrift(ctx, op, fresh) {
+			return nil
+		}
+		if fresh.ObservedState == "RUNNING" {
+			secretCreate := false
+			if req.Spec.GetDeploymentId() != "" {
+				if dep, depErr := c.store.GetDeployment(ctx, req.Spec.GetDeploymentId()); depErr != nil {
+					return fmt.Errorf("load deployment for create recovery: %w", depErr)
+				} else if dep == nil {
+					return fmt.Errorf("load deployment for create recovery: deployment %s not found", req.Spec.GetDeploymentId())
+				} else {
+					secretCreate = len(dep.SecretRefs) != 0
+				}
 			}
-		}
-		if !secretCreate {
-			c.metrics.Inc("firepaas_reconcile_actions_total", map[string]string{"kind": "ack_lost_reconcile"}, 1)
-			_ = c.resv.Release(ctx, op.ID)
-			c.userEvent(ctx, op.ProjectID, req.Spec.GetAppId(), op.MachineID, store.UserEventMachineCreated,
-				map[string]any{"generation": op.Generation, "node_id": m.NodeID, "recovered": true})
-			return c.store.CompleteOperation(ctx, op.ID, "SUCCEEDED", nil, "")
-		}
-		lease, leaseErr := c.store.SecretLeaseForExecution(ctx, op.MachineID, op.ExecutionID)
-		if leaseErr == nil && secretLeaseConfirmsCreate(lease, op, time.Now()) {
-			c.metrics.Inc("firepaas_reconcile_actions_total", map[string]string{"kind": "ack_lost_reconcile"}, 1)
-			_ = c.resv.Release(ctx, op.ID)
-			c.userEvent(ctx, op.ProjectID, req.Spec.GetAppId(), op.MachineID, store.UserEventMachineCreated,
-				map[string]any{"generation": op.Generation, "node_id": m.NodeID, "recovered": true})
-			if lease.State == store.SecretLeaseAcked {
-				c.userEvent(ctx, op.ProjectID, req.Spec.GetAppId(), op.MachineID, store.UserEventSecretDelivered,
-					map[string]any{"generation": op.Generation, "recovered": true})
+			if !secretCreate {
+				c.metrics.Inc("firepaas_reconcile_actions_total", map[string]string{"kind": "ack_lost_reconcile"}, 1)
+				_ = c.resv.Release(ctx, op.ID)
+				c.userEvent(ctx, op.ProjectID, req.Spec.GetAppId(), op.MachineID, store.UserEventMachineCreated,
+					map[string]any{"generation": op.Generation, "node_id": fresh.NodeID, "recovered": true})
+				return c.store.CompleteOperation(ctx, op.ID, "SUCCEEDED", nil, "")
 			}
-			return c.store.CompleteOperation(ctx, op.ID, "SUCCEEDED", nil, "")
-		}
-		if leaseErr == nil {
-			nodeID := m.NodeID
-			if nodeID == "" {
-				nodeID = op.DispatchNodeID
+			lease, leaseErr := c.store.SecretLeaseForExecution(ctx, op.MachineID, op.ExecutionID)
+			if leaseErr == nil && secretLeaseConfirmsCreate(lease, op, time.Now()) {
+				c.metrics.Inc("firepaas_reconcile_actions_total", map[string]string{"kind": "ack_lost_reconcile"}, 1)
+				_ = c.resv.Release(ctx, op.ID)
+				c.userEvent(ctx, op.ProjectID, req.Spec.GetAppId(), op.MachineID, store.UserEventMachineCreated,
+					map[string]any{"generation": op.Generation, "node_id": fresh.NodeID, "recovered": true})
+				if lease.State == store.SecretLeaseAcked {
+					c.userEvent(ctx, op.ProjectID, req.Spec.GetAppId(), op.MachineID, store.UserEventSecretDelivered,
+						map[string]any{"generation": op.Generation, "recovered": true})
+				}
+				return c.store.CompleteOperation(ctx, op.ID, "SUCCEEDED", nil, "")
 			}
-			return c.cleanupUncertainSecretCreate(ctx, op, lease, nodeID,
-				"running execution has unconfirmed secret delivery")
+			if leaseErr == nil {
+				nodeID := fresh.NodeID
+				if nodeID == "" {
+					nodeID = op.DispatchNodeID
+				}
+				return c.cleanupUncertainSecretCreate(ctx, op, lease, nodeID,
+					"running execution has unconfirmed secret delivery")
+			}
+			return fmt.Errorf("load secret lease for running execution %s: %w", op.ExecutionID, leaseErr)
 		}
-		return fmt.Errorf("load secret lease for running execution %s: %w", op.ExecutionID, leaseErr)
 	}
 
 	// M4（ADR-0006/0010）：一次性字段在派发时现算，不进 op.Request 持久化。
@@ -585,9 +627,13 @@ func (c *Controller) processCreate(ctx context.Context, op store.Operation) erro
 					"agent did not confirm secret delivery")
 			}
 		}
-		if err := c.store.UpdateMachineNodeAndObserved(ctx, machine.MachineId, choice.NodeID,
-			machine.ExecutionId, machine.State.String(), machine.SlotIp, machine.Readiness.String()); err != nil {
+		okCAS, err := c.recordObservedOrSupersede(ctx, op, choice.NodeID,
+			machine.State.String(), machine.SlotIp, machine.Readiness.String())
+		if err != nil {
 			return err
+		}
+		if !okCAS {
+			return nil
 		}
 		result, _ := protojson.Marshal(machine)
 		c.metrics.Inc("firepaas_operations_total", map[string]string{"kind": "create", "result": "succeeded"}, 1)

@@ -69,7 +69,7 @@ jobs:
 
       - name: Shell syntax and helper tests
         run: |
-          bash -n scripts/lab/*.sh scripts/lab/lib/*.sh scripts/lab/archive/*.sh
+          bash -n scripts/*.sh scripts/lab/*.sh scripts/lab/lib/*.sh scripts/lab/archive/*.sh
           bash scripts/lab/lib/runtime_test.sh
 
       - name: Nomad 1.10 job validation
@@ -141,10 +141,9 @@ jobs:
     # 依赖漏洞扫描：govulncheck 版本显式钉扎（v1.7.0 要求 go >= 1.25，与仓库/CI
     # 的 Go 1.25 一致；v1.8.0 已要求 go >= 1.26）。
     #
-    # 2026-09-10 接入时为 advisory：当前树存在 6 条可达漏洞，其中
-    # cilium/ebpf v0.12.3 的修复需要 v0.22.0（大版本跳变 + 重新生成 eBPF 对象，
-    # 与进行中的网络工作冲突），grpc/x/text/otel 的修复见 dependabot。
-    # 依赖升级完成后删除 continue-on-error，恢复 fail-on-findings 门禁。
+    # 当前为 advisory（仍有上游传递依赖如 golang.org/x/net、otel、klauspost/compress
+    # 及 Go 补丁版本相关的可达漏洞待分批升级；cilium/ebpf 已升级至 v0.22.0）。
+    # 存量可达漏洞清零后删除 continue-on-error，恢复 fail-on-findings 门禁。
     continue-on-error: true
     runs-on: ubuntu-latest
     steps:
