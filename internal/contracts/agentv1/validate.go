@@ -107,6 +107,11 @@ func ValidateMachineSpecForCreate(spec *pb.MachineSpec) error {
 			}
 		}
 	}
+	// ingress_port 是 uint64：超 65535 时截断为 uint32 会绕过 services
+	// 端口对齐校验（如 4294975376 截断为 8080），先在原宽度拒绝。
+	if ip := spec.GetNetwork().GetIngressPort(); ip > 65535 {
+		return fmt.Errorf("spec.network.ingress_port %d must be in [0,65535]", ip)
+	}
 	// v1.3-A（ADR-0027）：egress policy 契约校验（agent 侧 fail closed）。
 	if spec.GetNetwork() != nil {
 		if err := ValidateEgressPolicy(spec.GetNetwork().GetEgress()); err != nil {
@@ -614,7 +619,9 @@ func ValidateApplyFabricRequest(req *pb.ApplyFabricRequest) error {
 		}
 	}
 	seenBinding := newDupSet[string]()
-	seenULA := newDupSet[netip.Addr]()
+	// ULA 分配在 execution 维度：同一 execution 的多个 service 共用 guest
+	// ULA（逐 service 出行），只有不同 execution 复用同一 ULA 才是冲突。
+	seenULA := make(map[netip.Addr]string)
 	for i, m := range req.GetIdentities() {
 		switch {
 		case m.GetIdentityId() == 0:
@@ -634,7 +641,7 @@ func ValidateApplyFabricRequest(req *pb.ApplyFabricRequest) error {
 		case m.GetGeneration() == 0:
 			return fmt.Errorf("identities[%d].generation must be > 0", i)
 		}
-		key := m.GetMachineId() + "/" + m.GetExecutionId()
+		key := m.GetMachineId() + "/" + m.GetExecutionId() + "/" + m.GetService()
 		if seenBinding.add(key) {
 			return fmt.Errorf("identities[%d] binding %s duplicated", i, key)
 		}
@@ -642,9 +649,11 @@ func ValidateApplyFabricRequest(req *pb.ApplyFabricRequest) error {
 		if err != nil || !ulanet.IsULAAddr(ula) {
 			return fmt.Errorf("identities[%d].ula %q is not a ULA IPv6 address", i, m.GetUla())
 		}
-		if seenULA.add(ula) {
-			return fmt.Errorf("identities[%d].ula %s duplicated across bindings", i, ula)
+		executionKey := m.GetMachineId() + "/" + m.GetExecutionId()
+		if prev, dup := seenULA[ula]; dup && prev != executionKey {
+			return fmt.Errorf("identities[%d].ula %s duplicated across executions", i, ula)
 		}
+		seenULA[ula] = executionKey
 		// G2a 起身份集合为集群全域（跨节点源绑定/策略解析）：ULA 只需是
 		// 合法 ULA，不再要求落在接收节点自身 /64 内（远端 workload 的
 		// ULA 必然在其它节点前缀）。节点内路由仍由本机 ipcache/路由表约束。

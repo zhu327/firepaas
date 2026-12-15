@@ -194,6 +194,49 @@ func TestCreateLifecycleIsAtomicAndReplayDoesNotExtendTTL(t *testing.T) {
 		m.RestartBackoffSeconds != 13 || m.RestartStableWindowSeconds != 29 {
 		t.Fatalf("lifecycle policy not atomically preserved: %+v", m)
 	}
+
+	// recreateMachine 路径通过 EnsureAppAndEnqueueCreate（ExpiresAt 固定 nil）
+	// 换代重建存活 TTL 机器时，不得把已有 expires_at 抹成 NULL。
+	recreateOp := "op-create-lifecycle-recreate"
+	recreateRaw := ensureCreateRequest(t, machineID, "dep-create-lifecycle", "exec-create-lifecycle-2", recreateOp)
+	if _, err := s.EnsureAppAndEnqueueCreate(ctx, CreateMachineParams{
+		ProjectID: project, AppID: appID, Hostname: machineID + ".test", ImageRef: "img",
+		VCPU: 1, MemMIB: 512, DiskMIB: 0, IngressPort: 8080, MachineID: machineID,
+		DeploymentID: "dep-create-lifecycle", ExecutionID: "exec-create-lifecycle-2", OperationID: recreateOp,
+		Generation: 3, ReplicaOrdinal: 0, RequestJSON: recreateRaw,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m, err = s.GetMachine(ctx, machineID)
+	if err != nil || m == nil {
+		t.Fatal("get machine after recreate")
+	}
+	if m.ExpiresAt == nil || !m.ExpiresAt.Equal(expires) {
+		t.Fatalf("recreate wiped expires_at: got %v want %v", m.ExpiresAt, expires)
+	}
+
+	// 显式复活 DELETED 墓碑（EnsureAppAndEnqueueCreateResurrect）时，旧墓碑的
+	// expires_at 应被新请求覆盖（避免被旧到期时间立即 TTL 回收）。
+	if err := s.MarkMachineDeleted(ctx, machineID); err != nil {
+		t.Fatal(err)
+	}
+	resurrectOp := "op-create-lifecycle-resurrect"
+	resurrectRaw := ensureCreateRequest(t, machineID, "dep-create-lifecycle", "exec-create-lifecycle-3", resurrectOp)
+	if _, err := s.EnsureAppAndEnqueueCreateResurrect(ctx, CreateMachineParams{
+		ProjectID: project, AppID: appID, Hostname: machineID + ".test", ImageRef: "img",
+		VCPU: 1, MemMIB: 512, DiskMIB: 0, IngressPort: 8080, MachineID: machineID,
+		DeploymentID: "dep-create-lifecycle", ExecutionID: "exec-create-lifecycle-3", OperationID: resurrectOp,
+		Generation: 4, ReplicaOrdinal: 0, RequestJSON: resurrectRaw,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m, err = s.GetMachine(ctx, machineID)
+	if err != nil || m == nil {
+		t.Fatal("get machine after resurrect")
+	}
+	if m.ExpiresAt != nil {
+		t.Fatalf("resurrected tombstone must clear old expires_at, got %v", m.ExpiresAt)
+	}
 }
 
 func TestRecordRestartAttemptRejectsDeleted(t *testing.T) {

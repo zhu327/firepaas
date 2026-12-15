@@ -444,16 +444,19 @@ func (c *RouteCache) Get(ctx context.Context, key string, load Load) (any, bool,
 	switch {
 	case err == nil:
 		rev := snapshotRevision(v)
-		if cur, has := c.cache.get(key); has && cur.Value != nil && rev < cur.Revision {
+		if cur, has := c.cache.get(key); has && rev < cur.Revision {
 			// D-2 revision 回退守卫：回源拿到的是比缓存更旧的投影（乱序
-			// 发布/重放），绝不用旧快照回写高水位 entry——继续服务缓存的
-			// last-known-good（它比权威此刻给出的还新；与 serve-stale 同源
-			// 的降级语义，计 servedStale）。守卫只针对“同 key 的正向 redraw”：
-			// 不影响 fresh 命中、不影响回源失败时的 serve-stale、也不影响
-			// 负缓存条目（权威 miss 的墓碑不是可服务投影，不适用新旧比较）。
+			// 发布/重放），绝不用旧快照回写高水位 entry。正向缓存继续服务
+			// last-known-good（与 serve-stale 同源）；墓碑（权威已删除，Value
+			// ==nil 但保留高水位）同样拒绝低 revision 正向重放——按删除
+			// 语义返回 ErrNotFound，不得让旧 backend 复活。
 			c.revisionRejects.Add(1)
 			c.cache.touch(key)
-			rv, rstale, rerr = cur.Value, true, nil
+			if cur.Value != nil {
+				rv, rstale, rerr = cur.Value, true, nil
+			} else {
+				rv, rstale, rerr = nil, false, ErrNotFound
+			}
 		} else {
 			c.cache.set(key, CachedRoute{Value: v, FetchedAt: fetchedAt, Revision: rev})
 			c.cache.evict(c.maxEntries())
@@ -495,11 +498,14 @@ func (c *RouteCache) Get(ctx context.Context, key string, load Load) (any, bool,
 
 // Invalidate 清空单个 host（发布切换后加速收敛；TTL 兜底）。同时丢弃
 // 在途 flight：后续 Get（含失效重试路径）必须重新回源，而不是合并到
-// 失效前已开始的 load。
+// 失效前已开始的 load。既有 entry 不整体删除：改写为已过期的墓碑保留
+// revision 高水位，失效后到到的低 revision 重放仍被守卫拒绝。
 func (c *RouteCache) Invalidate(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.cache.delete(key)
+	if cur, has := c.cache.get(key); has {
+		c.cache.set(key, CachedRoute{Value: nil, FetchedAt: c.nowFn().Add(-negativeTTL - time.Second), Revision: cur.Revision})
+	}
 	delete(c.flights, key)
 }
 

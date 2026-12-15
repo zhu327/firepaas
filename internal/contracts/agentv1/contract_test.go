@@ -225,6 +225,14 @@ func TestValidateMachineSpecForCreate(t *testing.T) {
 	if err := ValidateMachineSpecForCreate(&pb.MachineSpec{ProjectId: "p"}); err == nil {
 		t.Fatal("expected error for incomplete spec")
 	}
+	// ingress_port 是 uint64：4294975376 截断为 uint32 即 8080，必须在
+	// 原宽度拒绝，不得靠 services 端口对齐侥幸放行。
+	overflow := proto.Clone(valid).(*pb.MachineSpec)
+	overflow.Network = &pb.NetworkSpec{IngressPort: 4294975376}
+	overflow.Services = []*pb.ServiceSpec{{Name: "http", InternalPort: 8080}}
+	if err := ValidateMachineSpecForCreate(overflow); err == nil {
+		t.Fatal("expected error for overflowing ingress_port")
+	}
 }
 
 func TestLocalIntegrityContractsFailClosed(t *testing.T) {
@@ -387,6 +395,16 @@ func TestValidateApplyFabricRequest(t *testing.T) {
 	if err := ValidateApplyFabricRequest(valid); err != nil {
 		t.Fatalf("valid fabric rejected: %v", err)
 	}
+	// 多 service deployment：同一 execution 的各 service 共享 guest ULA、
+	// 以各自 identity_id 出行，不得判重（快照逐 service 出行的正常形态）。
+	multiSvc := proto.Clone(valid).(*pb.ApplyFabricRequest)
+	multiSvc.Identities = append(multiSvc.Identities, &pb.IdentityMapping{
+		IdentityId: 2, TrustDomain: "firepaas.local", ProjectId: "p", AppId: "a",
+		Service: "web", Ula: "fd7a:9a55:1::5", MachineId: "m1", ExecutionId: "e1", Generation: 3,
+	})
+	if err := ValidateApplyFabricRequest(multiSvc); err != nil {
+		t.Fatalf("multi-service same-execution identities rejected: %v", err)
+	}
 	// G2a 增量：eastwest 全表 + mesh_direct 声明必须通过。
 	withPolicy := proto.Clone(valid).(*pb.ApplyFabricRequest)
 	withPolicy.Identities[0].MeshDirect = true
@@ -429,6 +447,13 @@ func TestValidateApplyFabricRequest(t *testing.T) {
 				IdentityId:  2,
 				TrustDomain: "firepaas.local", ProjectId: "p", AppId: "a", Service: "api",
 				Ula: "fd7a:9a55:1::6", MachineId: "m1", ExecutionId: "e1", Generation: 3,
+			})
+		},
+		"dup ula across executions": func(r *pb.ApplyFabricRequest) {
+			r.Identities = append(r.Identities, &pb.IdentityMapping{
+				IdentityId:  3,
+				TrustDomain: "firepaas.local", ProjectId: "p", AppId: "a", Service: "api",
+				Ula: "fd7a:9a55:1::5", MachineId: "m2", ExecutionId: "e2", Generation: 3,
 			})
 		},
 		"bad eastwest rule": func(r *pb.ApplyFabricRequest) {

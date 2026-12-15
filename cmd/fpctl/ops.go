@@ -47,10 +47,10 @@ func runOps(args []string) error {
 		for _, op := range out.Operations {
 			done := "-"
 			if op.CompletedAt != nil {
-				done = (*op.CompletedAt)[11:19]
+				done = tsClock(*op.CompletedAt)
 			}
 			fmt.Printf("%-44s %-10s %-9s attempts=%d %s..%s  %s\n",
-				op.ID, op.Kind, op.Status, op.Attempts, op.CreatedAt[11:19], done, op.MachineID)
+				op.ID, op.Kind, op.Status, op.Attempts, tsClock(op.CreatedAt), done, op.MachineID)
 			if op.Error != "" && op.Status == "FAILED" {
 				fmt.Printf("    error: %s\n", boundedSnippet(op.Error, 160))
 			}

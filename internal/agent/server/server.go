@@ -87,8 +87,8 @@ type Server struct {
 	runtimeLimits runtimeLimits
 	runtimeSem    sessionSem
 
-	// allowExec（W3.2）：Exec/CopyTo 总开关，FIREPAAS_AGENT_ALLOW_EXEC=0/1，
-	// 默认 1（兼容）。0 时 Exec/CopyTo 直接 PermissionDenied（fence/mutation
+	// allowExec（W3.2）：Exec/CopyTo/CopyFrom 总开关，FIREPAAS_AGENT_ALLOW_EXEC=0/1，
+	// 默认 1（兼容）。0 时三者直接 PermissionDenied（fence/mutation
 	// 之前拒绝，不烧 operation_id）。
 	allowExec bool
 	// machineSessions（W3.2）：per-machine 并发上限，防单租户占满全局会话。
@@ -475,6 +475,9 @@ func (s *Server) PauseMachine(ctx context.Context, req *pb.PauseMachineRequest) 
 			"operation with machine_id/execution_id/operation_id is required",
 		)
 	}
+	if op.Generation == 0 {
+		return nil, status.Error(codes.InvalidArgument, "operation.generation must be > 0")
+	}
 	out, err := mutation.RunLifecycle(s.mutations, s.machineLifecycle(op, hashRequest(req),
 		func() (*pb.Machine, error) { return s.machines.Pause(ctx, op.MachineId, op.ExecutionId) },
 		func() (mutation.Recovery[*pb.Machine], error) {
@@ -497,6 +500,9 @@ func (s *Server) ResumeMachine(ctx context.Context, req *pb.ResumeMachineRequest
 			codes.InvalidArgument,
 			"operation with machine_id/execution_id/operation_id is required",
 		)
+	}
+	if op.Generation == 0 {
+		return nil, status.Error(codes.InvalidArgument, "operation.generation must be > 0")
 	}
 	out, err := mutation.RunLifecycle(s.mutations, s.machineLifecycle(op, hashRequest(req),
 		func() (*pb.Machine, error) { return s.machines.Resume(ctx, op.MachineId, op.ExecutionId) },

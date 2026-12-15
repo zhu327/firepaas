@@ -422,7 +422,13 @@ func (c *Controller) processCreate(ctx context.Context, op store.Operation) erro
 	// R8：ACK 丢失补账。普通 create 可由 execution-bound RUNNING 证明成功；
 	// secret create 还必须有同绑定且已 DELIVERED/ACKED 的 lease，不能仅凭 VM
 	// 运行态把“不确定是否投递”误判为成功。此处重新读库以拿到最新 fence 与观测。
-	if fresh, err := c.store.GetMachine(ctx, op.MachineID); err == nil && fresh != nil {
+	// 重读失败不得跳过补账直接派发（ACK 丢失窗口可能已创建，盲目重派会
+	// 撞幂等/重复调度）：返回 err 回队，下一轮重读再判。
+	fresh, err := c.store.GetMachine(ctx, op.MachineID)
+	if err != nil {
+		return err
+	}
+	if fresh != nil {
 		if fresh.DesiredState == "DELETED" {
 			_ = c.store.CompleteOperation(ctx, op.ID, "SUPERSEDED", nil,
 				"machine deleted; dropping stale create (no dispatch)")
@@ -838,7 +844,12 @@ func (c *Controller) processDelete(ctx context.Context, op store.Operation, mark
 		return err
 	}
 
-	m, _ := c.store.GetMachine(ctx, del.MachineId)
+	m, merr := c.store.GetMachine(ctx, del.MachineId)
+	if merr != nil {
+		// 查询失败不能按“机器不存在”收敛：节点不可达分支会把删除伪装
+		// 成功并提前释放配额。返回错误使 op 回队重试，确证不存在（m==nil）才收敛。
+		return fmt.Errorf("get machine for delete: %w", merr)
+	}
 	// Pinned reap/delete 必须优先使用 operation.dispatch_node_id：该节点是
 	// 观察到目标 execution 的位置。若先取 PG machine.node_id，failover 后
 	// 旧 execution 的 reap 会被发往新 execution 所在节点，围栏拒绝后又被

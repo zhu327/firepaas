@@ -112,22 +112,38 @@ func (w *WG) SyncPeers(ctx context.Context, peers []catalog.MeshPeerRecord) erro
 		return fmt.Errorf("mesh: key not initialized")
 	}
 	conf := w.buildPeerConfigLocked(peers)
-	if conf != w.applied {
-		if out, err := exec.CommandContext(ctx, "ip", "link", "show", w.iface).CombinedOutput(); err != nil {
-			if _, err := exec.CommandContext(ctx, "ip", "link", "add", w.iface, "type", "wireguard").CombinedOutput(); err != nil {
-				return fmt.Errorf("mesh: add %s: %w", w.iface, err)
+	created, err := w.ensureInterfaceLocked(ctx)
+	if err != nil {
+		return err
+	}
+	if created || conf != w.applied {
+		if created {
+			if w.applied != "" {
+				slog.Warn("mesh: wireguard interface missing, recreating", "iface", w.iface)
 			}
-			_ = out
+			// 接口新建或丢失重建：旧路由随接口消失，清记账强制本轮重装。
+			w.appliedRoutes = map[string]bool{}
 		}
 		if out, err := runWgSetconf(ctx, w.iface, conf); err != nil {
 			return fmt.Errorf("mesh: setconf: %v: %s", err, out)
 		}
-		// 接口 up（幂等；自地址由 SyncLoop 按本 hub 前缀配置——edge 只
-		// 主动外联也需要源地址选择与回程可达）。
+		// 接口 up（幂等；自地址由 SyncLoop 在 SyncPeers 之后按本 hub 前缀配置）。
 		_, _ = exec.CommandContext(ctx, "ip", "link", "set", w.iface, "up").CombinedOutput()
 		w.applied = conf
 	}
 	return w.syncRoutesLocked(ctx, peers)
+}
+
+// ensureInterfaceLocked 确保 WG 接口存在（不存在则创建并返回 created），
+// 不做 setconf。每拍探测存在性，兼顾首次建口与接口丢失自愈。
+func (w *WG) ensureInterfaceLocked(ctx context.Context) (bool, error) {
+	if _, err := exec.CommandContext(ctx, "ip", "link", "show", w.iface).CombinedOutput(); err != nil {
+		if _, err := exec.CommandContext(ctx, "ip", "link", "add", w.iface, "type", "wireguard").CombinedOutput(); err != nil {
+			return false, fmt.Errorf("mesh: add %s: %w", w.iface, err)
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // syncRoutesLocked 按 peer 前缀装经本接口的 v6 路由并回收退役 peer 路由
@@ -148,14 +164,23 @@ func (w *WG) syncRoutesLocked(ctx context.Context, peers []catalog.MeshPeerRecor
 		}
 		w.appliedRoutes[p.NodePrefix] = true
 	}
+	var delErr error
 	for prefix := range w.appliedRoutes {
 		if !want[prefix] {
-			_ = exec.CommandContext(ctx, "ip", "-6", "route", "del",
-				prefix, "dev", w.iface).Run()
+			out, err := exec.CommandContext(ctx, "ip", "-6", "route", "del",
+				prefix, "dev", w.iface).CombinedOutput()
+			if err != nil && !strings.Contains(string(out), "No such process") {
+				// 删除失败保留记账条目：下轮同步重试，不得静默丢弃导致
+				// 残留路由永久存在且再无人回收。
+				if delErr == nil {
+					delErr = fmt.Errorf("mesh: route del %s: %v: %s", prefix, err, strings.TrimSpace(string(out)))
+				}
+				continue
+			}
 			delete(w.appliedRoutes, prefix)
 		}
 	}
-	return nil
+	return delErr
 }
 
 // buildPeerConfigLocked 构造 wg setconf 配置串（纯函数供单测断言形态）。
@@ -416,9 +441,11 @@ func SyncLoop(ctx context.Context, wg *WG, rdb *redis.Client, every time.Duratio
 			slog.Warn("edge mesh peers unavailable, keeping current set", "error", err)
 		} else {
 			self, filtered := splitSelfPeer(peers, edgeID)
-			// 自身记录：配本接口 ULA（前缀基址；replace 幂等），不进 peer 集。
-			// 失败记 Warn：自地址装不上时直达静默全失败（回落掩盖，排障困难）。
-			if self != nil {
+			// 先 SyncPeers 确保接口已创建/自愈并 up，再配本接口自地址——
+			// 否则首次建口或接口丢失重建当拍的 addr replace 会因接口尚不存在而失败。
+			if err := wg.SyncPeers(ctx, filtered); err != nil {
+				slog.Warn("edge mesh sync peers", "error", err)
+			} else if self != nil {
 				addr := selfULAAddr(self.NodePrefix)
 				if addr == "" {
 					slog.Warn("edge mesh self prefix unparsable, skipping self addr",
@@ -428,9 +455,6 @@ func SyncLoop(ctx context.Context, wg *WG, rdb *redis.Client, every time.Duratio
 					slog.Warn("edge mesh self addr failed, direct may silently fail",
 						"edge_id", edgeID, "addr", addr, "iface", wg.iface, "error", err)
 				}
-			}
-			if err := wg.SyncPeers(ctx, filtered); err != nil {
-				slog.Warn("edge mesh sync peers", "error", err)
 			}
 		}
 		select {

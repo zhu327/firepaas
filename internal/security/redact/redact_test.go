@@ -65,6 +65,34 @@ func TestRedactTextRemovesURLsAndFlattenedSecrets(t *testing.T) {
 	}
 }
 
+// 赋值正则须与结构化敏感键表同源：credential/proxy_credential/secret_value/
+// value_ciphertext/wrapped_dek 等形态在非结构化错误文本中同样打码。
+func TestRedactTextCoversSensitiveAssignmentKeys(t *testing.T) {
+	cases := []string{
+		"proxy_credential=hunter2",
+		"proxyCredential: hunter2",
+		"secret_value=hunter2",
+		"value_ciphertext=hunter2",
+		"ciphertext=hunter2",
+		"wrapped_dek=hunter2",
+		"dek_wrapped=hunter2",
+		"credential=hunter2",
+		"secret_env=hunter2",
+		"traffic_token=hunter2",
+	}
+	for _, in := range cases {
+		got := RedactText("failed: " + in + " ok")
+		if strings.Contains(got, "hunter2") {
+			t.Fatalf("RedactText leaked value for %q: %s", in, got)
+		}
+	}
+	// 裸动词 "wrapped" 不得误杀正常 Go 错误包装文本。
+	plain := "error wrapped: connection refused"
+	if got := RedactText(plain); got != plain {
+		t.Fatalf("RedactText must not redact plain wrapped error: got %q, want %q", got, plain)
+	}
+}
+
 // F：bare 精确键 token/credential/secret/password——normalize 后整键匹配，
 // 不做子串匹配（tokens、secret_id、source_url_digest 等合法元数据键不受影响）。
 func TestExactBareKeys(t *testing.T) {

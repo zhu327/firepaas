@@ -356,7 +356,8 @@ func (s *Store) MeshDirectIndex(ctx context.Context) (*MeshDirectIndex, error) {
 		FROM machines m
 		JOIN apps a ON a.id = m.app_id
 		JOIN deployments d ON d.id = m.deployment_id,
-		LATERAL jsonb_array_elements(COALESCE(d.services, '[]'::jsonb)) AS svc`)
+		LATERAL jsonb_array_elements(COALESCE(d.services, '[]'::jsonb)) AS svc
+		WHERE m.desired_state <> 'DELETED' AND a.deleted_at IS NULL`)
 	if err != nil {
 		return nil, fmt.Errorf("mesh direct index: %w", err)
 	}

@@ -701,7 +701,7 @@ func (a *Adapter) Create(ctx context.Context, req *pb.CreateMachineRequest) (*pb
 		// 刚创建的实例并返回错误（controller 会按退避重试）。
 		tap := network.GenerateTAPName(inst.Id)
 		if err := a.network.AttachNetns(ctx, api.NetnsSpec{MachineID: req.MachineId, Tap: tap, GuestIP: inst.IP, GuestIP6: ula6, GuestGW6: ula6gw}); err != nil {
-			a.deleteInstanceOrWarn(ctx, inst.Id, req.MachineId, "slot attach cleanup")
+			a.cleanupFailedCreate(ctx, inst.Id, req.MachineId, "slot attach cleanup")
 			return nil, fmt.Errorf("slot attach: %w", err)
 		}
 	}
@@ -711,12 +711,12 @@ func (a *Adapter) Create(ctx context.Context, req *pb.CreateMachineRequest) (*pb
 	if a.egressMgr != nil && spec.GetNetwork().GetEgress() != nil {
 		policy, perr := egress.FromProto(spec.GetNetwork().GetEgress())
 		if perr != nil {
-			a.deleteInstanceOrWarn(ctx, inst.Id, req.MachineId, "egress policy cleanup")
+			a.cleanupFailedCreate(ctx, inst.Id, req.MachineId, "egress policy cleanup")
 			return nil, fmt.Errorf("egress policy: %w", perr)
 		}
 		if err := a.egressMgr.Apply(ctx, req.MachineId, spec.GetExecutionId(),
 			spec.GetProjectId(), spec.GetAppId(), inst.IP, policy); err != nil {
-			a.deleteInstanceOrWarn(ctx, inst.Id, req.MachineId, "egress apply cleanup")
+			a.cleanupFailedCreate(ctx, inst.Id, req.MachineId, "egress apply cleanup")
 			return nil, fmt.Errorf("egress apply: %w", err)
 		}
 	}
@@ -724,7 +724,7 @@ func (a *Adapter) Create(ctx context.Context, req *pb.CreateMachineRequest) (*pb
 		// 同步投递（ADR-0024）：值只在本函数内存与 guest tmpfs 存在；
 		// 失败即销毁实例（gate 未放行，无泄漏面），控制面换新 execution 重试。
 		if err := a.deliverSecrets(ctx, inst.Id, req.SecretEnv); err != nil {
-			a.deleteInstanceOrWarn(ctx, inst.Id, req.MachineId, "secret delivery cleanup")
+			a.cleanupFailedCreate(ctx, inst.Id, req.MachineId, "secret delivery cleanup")
 			return nil, fmt.Errorf("secret delivery: %w", err)
 		}
 		// 明文生命周期收口：投递完成立即清零，缩短明文在 agent 内存的停留。
@@ -735,13 +735,29 @@ func (a *Adapter) Create(ctx context.Context, req *pb.CreateMachineRequest) (*pb
 	return mapMachine(inst), nil
 }
 
-// deleteInstanceOrWarn 在 create 失败回收路径上尽力删除刚创建的实例。
-// 删除失败不再静默吞掉：孤儿实例（hypeman Name == machine_id）依赖控制面
-// R6 orphan 周期扫描兜底清理，本机日志是事故排查的唯一线索。
-func (a *Adapter) deleteInstanceOrWarn(ctx context.Context, instanceID, machineID, op string) {
-	if err := a.instances.DeleteInstance(ctx, instanceID); err != nil {
-		slog.Warn("create cleanup failed; orphan instance relies on control-plane R6 sweep",
+const failedCreateCleanupTimeout = 30 * time.Second
+
+// cleanupFailedCreate 在 create 失败回收路径上做与 Delete() 同序的完整
+// 补偿：删实例 + DetachNetns + egress Remove（各阶段独立 best-effort，
+// WithoutCancel + 有界超时防失败上下文已取消时整段跳过，也防挂起阻塞 handler）。
+// 此前只删实例会留下孤儿 slot/netns 与 egress 绑定：guest IP/slot 复用时
+// 新 create 被残留策略干扰。删除失败不再静默吞掉，孤儿实例由控制面 R6 扫描兜底。
+func (a *Adapter) cleanupFailedCreate(ctx context.Context, instanceID, machineID, op string) {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failedCreateCleanupTimeout)
+	defer cancel()
+	if err := a.instances.DeleteInstance(cctx, instanceID); err != nil && !errors.Is(err, instances.ErrNotFound) {
+		slog.Warn("create cleanup: delete instance failed; orphan relies on control-plane R6 sweep",
 			"op", op, "machine_id", machineID, "instance_id", instanceID, "error", err)
+	}
+	if a.network != nil {
+		if err := a.network.DetachNetns(cctx, machineID); err != nil {
+			slog.Warn("create cleanup: detach netns failed", "op", op, "machine_id", machineID, "error", err)
+		}
+	}
+	if a.egressMgr != nil {
+		if err := a.egressMgr.Remove(cctx, machineID); err != nil {
+			slog.Warn("create cleanup: egress remove failed", "op", op, "machine_id", machineID, "error", err)
+		}
 	}
 }
 
@@ -937,8 +953,12 @@ func servicePortAllowed(servicesTag string, wantPort int) bool {
 }
 
 func (a *Adapter) ensureImageReady(ctx context.Context, imageRef string) error {
-	// 已在队列/已存在等错误继续等待 ready。
-	_, _ = a.images.CreateImage(ctx, images.CreateImageRequest{Name: imageRef})
+	// hypeman 对已缓存/在途拉取的正常复用返回 nil；此处仅在 registry 不可达、
+	// 限流或无效引用等异常时记 Warn，仍继续轮询本地 ListImages（本地已缓存时
+	// 可离线降级就绪，否则由 waitImageReady 的 ctx 上界/镜像 error 态收敛）。
+	if _, err := a.images.CreateImage(ctx, images.CreateImageRequest{Name: imageRef}); err != nil {
+		slog.Warn("create image request failed, polling local cache for readiness", "image", imageRef, "error", err)
+	}
 	// M5.1：改为 ListImages 轮询取代 WaitForReady——hypeman 对 OCI index
 	// digest 引用的 GetImage 寻址有缺陷（目录键是平台 manifest digest），
 	// 而 ListImages 的 Name 保留请求时的 digest 形态，可用于匹配。

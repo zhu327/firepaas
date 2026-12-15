@@ -617,6 +617,19 @@ func TestNewPartialConfigKeepsDefaults(t *testing.T) {
 		p.cfg.K != 3 || p.cfg.Alpha != 0.5 || p.cfg.WeightImage != 0.5 {
 		t.Fatalf("partial config normalization = %+v", p.cfg)
 	}
+	// 只设 WeightCPU 时 WeightMem 必须独立归一到默认，不得静默关闭内存维度。
+	if p.cfg.WeightMem != 0.5 {
+		t.Fatalf("WeightMem must default independently, got %v (%+v)", p.cfg.WeightMem, p.cfg)
+	}
+	memFull := healthyNode("memfull", "compute", 64, 1024)
+	memFree := healthyNode("memfree", "compute", 64, 65536)
+	pl2, err := p.Place(Request{VCPU: 1, MemMib: 512}, []Node{memFull, memFree}, rand.New(rand.NewSource(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pl2.NodeID != "memfree" {
+		t.Fatalf("memory dimension must participate in scoring: placed on %s", pl2.NodeID)
+	}
 	// 行为断言：半配置下镜像缓存亲和仍参与打分（已缓存节点胜出）。
 	cached := healthyNode("cached", "compute", 64, 65536)
 	cached.CachedImageDigests = map[string]bool{"sha256:x": true}

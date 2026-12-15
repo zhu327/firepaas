@@ -213,7 +213,12 @@ func (a *Adapter) RecoverRestore(
 		ctx,
 		&instances.ListSnapshotsFilter{Tags: tags.Tags{tagSnapshotID: req.GetSnapshotId()}},
 	)
-	if err != nil || len(snaps) != 1 {
+	if err != nil {
+		// 列表查询失败≠不存在：瞬时存储错误不得吞成终态 NotFound，否则
+		// 恢复/分叉路径跳过（且控制器按 permanent 终态化）。
+		return nil, "", "", false, fmt.Errorf("list snapshots: %w", err)
+	}
+	if len(snaps) != 1 {
 		return nil, "", "", false, ErrSnapshotNotFound
 	}
 	mode, _ := resolveRestoreMode(req.GetRestoreMode(), snaps[0].CompatibilityKey, req.GetCompatibilityKey())
@@ -268,7 +273,10 @@ func (a *Adapter) ForkSnapshot(ctx context.Context, req *pb.ForkSnapshotRequest)
 		ctx,
 		&instances.ListSnapshotsFilter{Tags: tags.Tags{tagSnapshotID: req.GetSnapshotId()}},
 	)
-	if err != nil || len(snaps) != 1 {
+	if err != nil {
+		return nil, fmt.Errorf("list snapshots: %w", err)
+	}
+	if len(snaps) != 1 {
 		return nil, ErrSnapshotNotFound
 	}
 	var spec pb.MachineSpec
@@ -313,7 +321,10 @@ func (a *Adapter) RestoreSnapshot(
 		ctx,
 		&instances.ListSnapshotsFilter{Tags: tags.Tags{tagSnapshotID: req.GetSnapshotId()}},
 	)
-	if err != nil || len(snaps) != 1 {
+	if err != nil {
+		return nil, "", "", fmt.Errorf("list snapshots: %w", err)
+	}
+	if len(snaps) != 1 {
 		return nil, "", "", ErrSnapshotNotFound
 	}
 	inst, err := a.instances.GetInstance(ctx, req.GetMachineId())

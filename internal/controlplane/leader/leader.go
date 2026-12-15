@@ -50,7 +50,7 @@ func Elect(ctx context.Context, dsn string, key string, onLeader func(ctx contex
 	for ctx.Err() == nil {
 		// 每次抢锁用独立 leaseCtx：onLeader 返回/进程退出/心跳失败时都释放锁。
 		leaseCtx, cancel := context.WithCancel(ctx)
-		acquired, done, err := tryAcquire(leaseCtx, cancel, cfg, key)
+		acquired, lease, err := tryAcquire(leaseCtx, cancel, cfg, key)
 		if err != nil {
 			cancel()
 			slog.Error("leader acquire", "error", err)
@@ -58,8 +58,11 @@ func Elect(ctx context.Context, dsn string, key string, onLeader func(ctx contex
 		if acquired {
 			slog.Info("leader acquired", "key", key)
 			err := runGuarded(leaseCtx, onLeader)
-			cancel() // 触发后台解锁
-			<-done   // 等待解锁与连接关闭收敛，避免自竞争或泄漏
+			// 解锁必须在 onLeader 返回之后：心跳失败触发的 cancel 只让
+			// onLeader 退出，心跳 goroutine 自身不解锁（见 tryAcquire）。
+			cancel()
+			<-lease.done // 心跳 goroutine 退出后才解锁与关连接
+			lease.release()
 			slog.Warn("leader lease ended", "key", key, "error", err)
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -85,15 +88,34 @@ func runGuarded(ctx context.Context, onLeader func(ctx context.Context) error) (
 	return onLeader(ctx)
 }
 
-// tryAcquire 在专用连接上抢锁；成功后立即返回 true 和解锁完成通知 done。
-// cancel 是 leaseCtx 的取消函数：持锁 goroutine 心跳失败时调用它辞任（P2-4），
-// 锁由该 goroutine 持有到辞任/退出，连接断开自动释放。
+// heldLease 是已持锁的会话租约。心跳 goroutine 只负责辞任（cancel
+// leaseCtx），从不解锁；解锁由持有者（Elect）在 onLeader 返回后调用
+// release 完成——杜绝“锁已释放而旧 leader 仍在写”的双主窗口。
+type heldLease struct {
+	conn *pgx.Conn
+	key  string
+	done chan struct{} // 心跳 goroutine 退出通知（不含解锁）
+}
+
+// release 解锁并关闭专用连接（均加时限：会话可能已僵死，超时后由连接
+// 断开收尾——服务端会话销毁即放锁）。只能在 done 关闭后调用一次。
+func (l *heldLease) release() {
+	uCtx, uCancel := context.WithTimeout(context.Background(), heartbeatTimeout)
+	_, _ = l.conn.Exec(uCtx, `SELECT pg_advisory_unlock(hashtext($1))`, l.key)
+	uCancel()
+	cCtx, cCancel := context.WithTimeout(context.Background(), heartbeatTimeout)
+	_ = l.conn.Close(cCtx)
+	cCancel()
+}
+
+// tryAcquire 在专用连接上抢锁；成功后返回 heldLease。cancel 是 leaseCtx
+// 的取消函数：心跳失败时调用它辞任（P2-4），onLeader 退出后由 Elect 解锁。
 func tryAcquire(
 	ctx context.Context,
 	cancel context.CancelFunc,
 	cfg *pgx.ConnConfig,
 	key string,
-) (bool, <-chan struct{}, error) {
+) (bool, *heldLease, error) {
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return false, nil, fmt.Errorf("dial leader conn: %w", err)
@@ -115,23 +137,15 @@ func tryAcquire(
 		return false, nil, nil
 	}
 
-	done := make(chan struct{})
+	lease := &heldLease{conn: conn, key: key, done: make(chan struct{})}
 	go func() {
-		defer close(done)
-		defer func() {
-			// 解锁与关闭均加时限：连接所在会话可能已僵死，无限期阻塞会泄漏专用连接
-			// 与 goroutine；超时后由连接断开收尾（服务端会话销毁即放锁）。
-			uCtx, uCancel := context.WithTimeout(context.WithoutCancel(ctx), heartbeatTimeout)
-			_, _ = conn.Exec(uCtx, `SELECT pg_advisory_unlock(hashtext($1))`, key)
-			uCancel()
-			closeBounded()
-		}()
+		defer close(lease.done)
 		ticker := time.NewTicker(HeartbeatEvery)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
-				return // 正常卸任：解锁由 defer 完成
+				return // 卸任：解锁由 Elect 在 onLeader 返回后 release
 			case <-ticker.C:
 				// P2-4 心跳：连接在服务端已死时 Exec 立即报错（TCP RST），
 				// 半开连接由心跳时限兜底。失败即辞任，消除静默双主。
@@ -140,11 +154,11 @@ func tryAcquire(
 				hbCancel()
 				if err != nil {
 					slog.Error("leader heartbeat failed, resigning", "key", key, "error", err)
-					cancel() // 触发 onLeader 退出 + defer 解锁（best-effort）
+					cancel() // 只触发 onLeader 退出；解锁等 onLeader 返回后由 Elect 做
 					return
 				}
 			}
 		}
 	}()
-	return true, done, nil
+	return true, lease, nil
 }

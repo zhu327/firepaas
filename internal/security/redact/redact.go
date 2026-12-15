@@ -8,6 +8,7 @@ package redact
 import (
 	"encoding/json"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -17,7 +18,7 @@ import (
 var sensitive = []string{
 	"secret_env", "secretenv", "secret_value", "secretvalue",
 	"ciphertext", "cipher_text",
-	"wrapped_dek", "wrappeddek", "wrapped",
+	"wrapped_dek", "wrappeddek", "dek_wrapped", "dekwrapped",
 	"proxy_credential", "proxycredential",
 	"traffic_token", "traffictoken",
 	"authorization", "password",
@@ -47,11 +48,34 @@ var sensitiveExactKeys = map[string]bool{
 var (
 	urlPattern = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
 	// Error strings commonly flatten structured fields as key=value or key: value.
-	// Keep the key for diagnosis while removing its value.
-	sensitiveAssignmentPattern = regexp.MustCompile(
-		`(?i)(source[_-]?url|authorization|password|api[_-]?key|bearer|token)\s*[:=]\s*[^\s,;]+`,
-	)
+	// Keep the key for diagnosis while removing its value. The key
+	// alternation is derived from the same sensitive tables above so the
+	// unstructured path cannot drift from the structured one.
+	sensitiveAssignmentPattern = regexp.MustCompile(buildAssignmentPattern())
 )
+
+// buildAssignmentPattern 从 sensitive/sensitiveExactKeys 两表派生赋值形态
+// 正则：下划线容忍 [_-]? 分隔变体（secret_env/secret-env/secretenv 均可），
+// 长键优先以保证复合键先于其词干匹配（如 proxy_credential 先于 credential）。
+func buildAssignmentPattern() string {
+	seen := make(map[string]bool)
+	var alts []string
+	add := func(key string) {
+		pat := strings.ReplaceAll(regexp.QuoteMeta(key), `_`, `[_-]?`)
+		if !seen[pat] {
+			seen[pat] = true
+			alts = append(alts, pat)
+		}
+	}
+	for _, key := range sensitive {
+		add(key)
+	}
+	for key := range sensitiveExactKeys {
+		add(key)
+	}
+	sort.Slice(alts, func(i, j int) bool { return len(alts[i]) > len(alts[j]) })
+	return `(?i)(` + strings.Join(alts, "|") + `)\s*[:=]\s*[^\s,;]+`
+}
 
 // RedactText removes URL-bearing and common flattened secret values from
 // unstructured errors before they are returned by operation/wait APIs.

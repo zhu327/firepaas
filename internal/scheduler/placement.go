@@ -210,8 +210,11 @@ func New(cfg BestOfKConfig, opts Options) *Placer {
 	if cfg.Alpha == 0 {
 		cfg.Alpha = DefaultBestOfKConfig().Alpha
 	}
-	if cfg.WeightCPU == 0 && cfg.WeightMem == 0 {
+	// CPU/Mem 权重独立归一：只设其一时另一维仍取默认，不得静默关闭该维打分。
+	if cfg.WeightCPU == 0 {
 		cfg.WeightCPU = 0.5
+	}
+	if cfg.WeightMem == 0 {
 		cfg.WeightMem = 0.5
 	}
 	if cfg.WeightImage == 0 && !opts.ImageAffinityDisabled {

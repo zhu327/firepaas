@@ -437,6 +437,15 @@ func (m *Manager) Reconcile(ctx context.Context, live []api.LiveInstance) error 
 	// 1/2/3：内核 ↔ 状态对齐。错误一律降级（记日志继续）：slot 异常不能
 	// 阻塞 agentd 启动（M3 真机事故：僵尸 guest 目录 → reconcile 报错 →
 	// agentd crash-loop → 整个节点数据面不可用）。
+	// carriedEgress：仍存活 machine 的持久化 egress 策略在 slot 被
+	// release（删后端 egress map）后须带到 Step 4 的重新 attach，否则
+	// TAP 变更重建后策略静默丢失（fail-open）。
+	carriedEgress := make(map[string]api.PolicySnapshot)
+	carryEgress := func(id string, s Slot) {
+		if _, alive := liveByID[id]; alive && s.Egress.Mode != "" {
+			carriedEgress[id] = s.Egress
+		}
+	}
 	for id, s := range m.slots {
 		exists, err := m.netnsExists(s.Index)
 		if err != nil {
@@ -449,6 +458,7 @@ func (m *Manager) Reconcile(ctx context.Context, live []api.LiveInstance) error 
 			// 残留会在 ifindex 复用窗口内作用于新 slot。releaseLocked
 			// 对“netns 已不存在”幂等（deleteNetns 容忍），best-effort
 			// 失败记 Warn 后继续。
+			carryEgress(id, s)
 			if err := m.releaseLocked(ctx, s); err != nil {
 				logf(slog.LevelWarn, "slot: reconcile release missing netns %s (degraded): %v", id, err)
 			}
@@ -479,6 +489,9 @@ func (m *Manager) Reconcile(ctx context.Context, live []api.LiveInstance) error 
 			}
 			continue
 		}
+		// TAP 不一致（如 execution 更替换了 TAP）：release 删后端 egress
+		// 映射前先把持久化策略带走，Step 4 重挂载时恢复。
+		carryEgress(id, s)
 		if err := m.releaseLocked(ctx, s); err != nil {
 			logf(slog.LevelWarn, "slot: reconcile release %s (degraded): %v", id, err)
 			continue
@@ -514,6 +527,7 @@ func (m *Manager) Reconcile(ctx context.Context, live []api.LiveInstance) error 
 			return err
 		}
 		s := Slot{Index: idx, MachineID: id, Tap: l.Tap, GuestIP: l.GuestIP, GuestIP6: l.GuestIP6}
+		s.Egress = carriedEgress[id]
 		if err := m.setupLocked(ctx, s); err != nil {
 			_ = m.releaseLocked(ctx, s)
 			delete(m.slots, id)
@@ -521,6 +535,12 @@ func (m *Manager) Reconcile(ctx context.Context, live []api.LiveInstance) error 
 			continue
 		}
 		m.slots[id] = s
+		// 重挂载恢复持久化 egress 策略（releaseLocked 已删后端映射）。
+		if s.Egress.Mode != "" {
+			if err := m.backend.ApplyEgress(ctx, m.mustRef(s), &s.Egress); err != nil {
+				logf(slog.LevelWarn, "slot: restore egress after re-attach %s (degraded): %v", id, err)
+			}
+		}
 		// 降级后自愈：live VM 曾因创建后崩溃窗口丢了 slot，此处重新接线。
 		logf(slog.LevelInfo, "slot: reconcile re-attached live machine %s (self-healed)", id)
 	}

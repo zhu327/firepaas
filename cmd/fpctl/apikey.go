@@ -83,10 +83,10 @@ func runAPIKey(args []string) error {
 			}
 			lastUsed := "-"
 			if k.LastUsed != nil {
-				lastUsed = (*k.LastUsed)[:19]
+				lastUsed = tsHead19(*k.LastUsed)
 			}
 			fmt.Printf("%s  %-8s %-24s scopes=%-12s project=%-12s last_used=%s created=%s\n",
-				k.ID, state, k.Name, strings.Join(k.Scopes, ","), orDefault(k.Project, "-"), lastUsed, k.Created[:19])
+				k.ID, state, k.Name, strings.Join(k.Scopes, ","), orDefault(k.Project, "-"), lastUsed, tsHead19(k.Created))
 		}
 	case "rm":
 		id, err := oneArg(args[1:], "usage: fpctl apikey rm <id>")

@@ -75,6 +75,9 @@ type AutoscaleTracker struct {
 	// 上报间隔推导覆盖——P2-8，不随 FIREPAAS_EDGE_AUTOSCALE_INTERVAL 改
 	// 节拍而失真）。
 	alpha float64
+	// reportInterval 是 reporter 实际拍频（装配时注入），WinMs 由此换算，
+	// 不得写死默认 5s——环境改间隔后控制器侧 RPS 换算必须跟随。
+	reportInterval time.Duration
 }
 
 // NewAutoscaleTracker 构造记账表；maxHosts<=0 取默认。
@@ -86,6 +89,25 @@ func NewAutoscaleTracker(maxHosts int) *AutoscaleTracker {
 }
 
 // alphaOrDefault 返回生效系数（零值防御：直接零值构造的 tracker 仍可用）。
+// setReportInterval 覆盖实际上报间隔（reporter 装配时调用；并发安全）。
+func (t *AutoscaleTracker) setReportInterval(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.reportInterval = d
+}
+
+// windowMs 返回滚动窗口毫秒数（2 个上报周期），按 tracker 实际间隔换算。
+func (t *AutoscaleTracker) windowMs() int64 {
+	interval := t.reportInterval
+	if interval <= 0 {
+		interval = autoscaleReportInterval
+	}
+	return int64(interval/time.Millisecond) * autoscaleRollingWindows
+}
+
 func (t *AutoscaleTracker) alphaOrDefault() float64 {
 	if t.alpha <= 0 {
 		return ewmaAlpha
@@ -204,7 +226,7 @@ func (t *AutoscaleTracker) snapshotForReport(now time.Time) map[string]HostSampl
 			HardRejected: sum.hardRejected,
 			Unserved:     sum.unserved,
 			TsMs:         ts,
-			WinMs:        int64(autoscaleReportInterval/time.Millisecond) * autoscaleRollingWindows,
+			WinMs:        t.windowMs(),
 		}
 		e.prev = e.cur
 		e.cur = hostWindow{}
@@ -257,6 +279,7 @@ func NewAutoscaleReporter(rdb autoscaleRedis, edgeID string, tracker *AutoscaleT
 	}
 	if tracker != nil {
 		tracker.setAlpha(ewmaAlphaForInterval(interval))
+		tracker.setReportInterval(interval)
 	}
 	return &AutoscaleReporter{
 		rdb: rdb, edgeID: edgeID, tracker: tracker, counters: counters,

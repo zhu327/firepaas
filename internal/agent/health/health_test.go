@@ -345,6 +345,41 @@ func TestProbeHTTPClientTimeoutNotCappingPolicy(t *testing.T) {
 	}
 }
 
+// guest 返回重定向时探针不得跟随（agent 在宿主 netns 代发请求 = SSRF）：
+// 3xx 按 ErrUseLastResponse 原样返回，目标端点不被请求。
+func TestProbeHTTPClientDoesNotFollowRedirects(t *testing.T) {
+	targetHit := make(chan struct{}, 1)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case targetHit <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer guest.Close()
+
+	resp, err := probeHTTPClient().Get(guest.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d, want 302 returned as-is", resp.StatusCode)
+	}
+	select {
+	case <-targetHit:
+		t.Fatal("redirect target was requested; probe followed redirect")
+	case <-time.After(200 * time.Millisecond):
+	}
+	if tr, ok := probeHTTPClient().Transport.(*http.Transport); !ok || tr.Proxy != nil {
+		t.Fatal("probe transport must not use environment proxy")
+	}
+}
+
 func mustPolicy(t *testing.T, h *pb.HealthCheckSpec) string {
 	t.Helper()
 	tag, err := EncodePolicy(h)

@@ -51,6 +51,18 @@ func TestAutoscaleEWMAMath(t *testing.T) {
 	}
 }
 
+// FIREPAAS_EDGE_AUTOSCALE_INTERVAL 覆盖后 WinMs 必须按实际拍频换算
+// (2×interval)，不得沿用写死的 5s×2——否则控制器 RPS 换算失真。
+func TestAutoscaleWinMsFollowsReportInterval(t *testing.T) {
+	tr := NewAutoscaleTracker(100)
+	_ = NewAutoscaleReporter(nil, "edge-1", tr, nil, 8*time.Second)
+	tr.Acquire("h")
+	s := tr.snapshotForReport(time.Now())
+	if got := s["h"].WinMs; got != 16000 {
+		t.Fatalf("win_ms=%d, want 16000 (2×8s)", got)
+	}
+}
+
 // 有界表：满则逐出最旧，不无界增长。
 func TestAutoscaleTrackerBounded(t *testing.T) {
 	tr := NewAutoscaleTracker(2)
@@ -104,7 +116,8 @@ func TestAutoscaleReporterWritesTTLKey(t *testing.T) {
 	if err := json.Unmarshal([]byte(fr.args[1].(string)), &s); err != nil {
 		t.Fatal(err)
 	}
-	if s.Unserved != 1 || s.RPS != 1 || s.TsMs != now.UnixMilli() || s.WinMs != 10000 {
+	// WinMs 按 reporter 实际间隔（1s×2）换算，不再写死默认 5s×2。
+	if s.Unserved != 1 || s.RPS != 1 || s.TsMs != now.UnixMilli() || s.WinMs != 2000 {
 		t.Fatalf("sample=%+v", s)
 	}
 	if got := counters.autoscaleReports.Load(); got != 1 {
@@ -197,7 +210,7 @@ func TestHandlerAutoscaleUnservedClassification(t *testing.T) {
 		}), counters, tracker
 	}
 
-	// 1) route 查无 → unserved。
+	// 1) route 查无 → unserved（ADR-0041：0 副本 app 的 route 键已 prune，靠此信号冷起）。
 	h, counters, _ := mkHandler(&fakeCatalog{err: ErrNotFound}, 8, NewRateLimiter(0, 0))
 	if code := serve(h, "missing.test", nil); code != http.StatusNotFound {
 		t.Fatalf("code=%d", code)

@@ -469,6 +469,10 @@ func (s *Store) ensureAppAndEnqueueCreate(
 				replica_ordinal = CASE WHEN machines.desired_state='DELETED' AND NOT $19 THEN machines.replica_ordinal ELSE EXCLUDED.replica_ordinal END,
 				ingress_port = CASE WHEN machines.desired_state='DELETED' AND NOT $19 THEN machines.ingress_port ELSE EXCLUDED.ingress_port END,
 				placement = CASE WHEN machines.desired_state='DELETED' AND NOT $19 THEN machines.placement ELSE EXCLUDED.placement END,
+				-- 仅在显式复活 DELETED 墓碑（$19=true）时重置 expires_at：
+				-- 存活行经 recreateMachine(EnsureAppAndEnqueueCreate) 重建时
+				-- EXCLUDED.expires_at 恒为 NULL，不得抹掉既有 TTL。
+				expires_at = CASE WHEN machines.desired_state='DELETED' AND $19 THEN EXCLUDED.expires_at ELSE machines.expires_at END,
 				-- generation 单调不回退（P1-3）：换代重建后用户携旧默认值重试
 				-- 不得拉低 fence 水位，否则 agent 会拒绝后续合法 create。
 				observed_state = CASE
@@ -1123,7 +1127,8 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) error {
 			disk_total_mib=EXCLUDED.disk_total_mib, cpu_percent=EXCLUDED.cpu_percent,
 			mem_used_mib=EXCLUDED.mem_used_mib, mem_allocated_mib=EXCLUDED.mem_allocated_mib,
 			disk_used_mib=EXCLUDED.disk_used_mib, grpc_addr=EXCLUDED.grpc_addr,
-			proxy_addr=EXCLUDED.proxy_addr, image_cache=EXCLUDED.image_cache,
+			proxy_addr=EXCLUDED.proxy_addr,
+			image_cache=CASE WHEN EXCLUDED.image_cache = '[]'::jsonb THEN nodes.image_cache ELSE EXCLUDED.image_cache END,
 			feature_ids=EXCLUDED.feature_ids, protocol_version=EXCLUDED.protocol_version,
 			snapshot_compatibility_key=EXCLUDED.snapshot_compatibility_key,
 			last_seen_at=now(), updated_at=now()`,

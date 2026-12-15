@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -267,5 +269,86 @@ func TestSplitSelfPeer(t *testing.T) {
 	}
 	if got := selfULAAddr("not-a-prefix"); got != "" {
 		t.Fatalf("bad prefix must yield empty addr: %q", got)
+	}
+}
+
+// TestWGSyncPeersSelfHealsMissingInterface：接口丢失后即使 peer 配置指纹
+// 未变，SyncPeers 也必须重建接口、重新 setconf、up 并重装路由；正常稳定拍
+// 不重复调用 setconf / link set up。
+func TestWGSyncPeersSelfHealsMissingInterface(t *testing.T) {
+	binDir := t.TempDir()
+	logPath := filepath.Join(binDir, "cmd.log")
+	stateFile := filepath.Join(binDir, "iface.exists")
+
+	ipScript := `#!/bin/sh
+echo "ip $*" >> "` + logPath + `"
+if [ "$1" = "link" ] && [ "$2" = "show" ]; then
+  [ -f "` + stateFile + `" ] && exit 0 || exit 1
+fi
+if [ "$1" = "link" ] && [ "$2" = "add" ]; then
+  : > "` + stateFile + `"
+  exit 0
+fi
+exit 0
+`
+	wgScript := `#!/bin/sh
+echo "wg $*" >> "` + logPath + `"
+cat >/dev/null
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(binDir, "ip"), []byte(ipScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "wg"), []byte(wgScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	w := NewWG("fp-edge-heal", t.TempDir(), 51821)
+	w.priv = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	peers := []catalog.MeshPeerRecord{
+		{NodeID: "n1", Pubkey: "PUB1", Endpoint: "10.0.0.1:51820", NodePrefix: "fd7a:9a55:0:1::/64"},
+	}
+
+	// 第 1 拍：首次建口 + setconf + up + 路由。
+	if err := w.SyncPeers(context.Background(), peers); err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+	// 第 2 拍（接口存在、配置未变）：不得重复 setconf 或 link set up。
+	if err := os.Truncate(logPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.SyncPeers(context.Background(), peers); err != nil {
+		t.Fatalf("steady sync: %v", err)
+	}
+	steadyLog, _ := os.ReadFile(logPath)
+	if strings.Contains(string(steadyLog), "wg setconf") || strings.Contains(string(steadyLog), "link set") {
+		t.Fatalf("steady sync must not re-run setconf/link-up:\n%s", steadyLog)
+	}
+
+	// 模拟外部删除接口，配置指纹仍相同 → 必须自愈（重建 + setconf + up + 重装路由）。
+	if err := os.Remove(stateFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(logPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.SyncPeers(context.Background(), peers); err != nil {
+		t.Fatalf("heal sync: %v", err)
+	}
+	healLogBytes, _ := os.ReadFile(logPath)
+	healLog := string(healLogBytes)
+	for _, want := range []string{
+		"ip link add fp-edge-heal type wireguard",
+		"wg setconf fp-edge-heal /dev/stdin",
+		"ip link set fp-edge-heal up",
+		"ip -6 route replace fd7a:9a55:0:1::/64 dev fp-edge-heal",
+	} {
+		if !strings.Contains(healLog, want) {
+			t.Fatalf("self-heal missing %q:\n%s", want, healLog)
+		}
+	}
+	if strings.Count(healLog, "ip link show") != 1 {
+		t.Fatalf("self-heal should probe ip link show once, got:\n%s", healLog)
 	}
 }

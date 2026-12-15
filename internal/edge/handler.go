@@ -687,6 +687,7 @@ func (h *Handler) handleProxyError(w http.ResponseWriter, r *http.Request, err e
 			mark(retryTransport) {
 			return
 		}
+		w.Header().Del(HeaderMachineID)
 		http.Error(w, "agent proxy unavailable", http.StatusBadGateway)
 		return
 	}
@@ -697,6 +698,7 @@ func (h *Handler) handleProxyError(w http.ResponseWriter, r *http.Request, err e
 	// P0#4：兜底分支不回传 err.Error()——transport 拨号错误通常携带
 	// RFC1918 内部地址，对客户端统一固定文案，细节只进内部日志。
 	slog.Warn("edge upstream proxy error", "error", err)
+	w.Header().Del(HeaderMachineID)
 	http.Error(w, "agent proxy unavailable", http.StatusBadGateway)
 }
 
@@ -830,6 +832,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	)
 	h.cnt.observeRouteLookup(time.Since(lookupStart).Seconds())
 	if errors.Is(err, ErrNotFound) {
+		// ADR-0041 §2/§4.4：零副本 app 的 route 键已被 PruneRoutes 删除，
+		// 必须记录 unserved 作为 0→1 冷起信号（tracker 表有界且 Redis 键带
+		// 20s TTL，controller 只查已知 app.hostname，不因未知 Host 误扩）。
 		h.noteUnserved(host)
 		http.Error(w, "no route for hostname", http.StatusNotFound)
 		return
@@ -894,6 +899,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !requestHasNoBody(r) {
+		w.Header().Del(HeaderMachineID)
 		if retry == retryForbidden {
 			http.Error(w, "agent proxy rejected request", http.StatusForbidden)
 		} else {
@@ -908,14 +914,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.routes.Invalidate(key)
 	retryRoute := route
 	lookupStart = time.Now()
-	if nv, _, e := h.routes.Get(r.Context(), key, func(ctx context.Context, _ string) (any, error) { return h.loadRoute(ctx, host, port) }); e == nil {
+	retryStale := false
+	if nv, st, e := h.routes.Get(r.Context(), key, func(ctx context.Context, _ string) (any, error) { return h.loadRoute(ctx, host, port) }); e == nil {
+		retryStale = st
 		if nr, ok := nv.(*catalog.Route); ok && nr != nil {
 			retryRoute = nr
 		}
 	}
 	h.cnt.observeRouteLookup(time.Since(lookupStart).Seconds())
+	if retryStale {
+		h.cnt.staleServes.Add(1)
+	}
 	retryBackend, err := h.selectBackend(retryRoute, r.Header.Get(HeaderPinMachine))
 	if err != nil {
+		w.Header().Del(HeaderMachineID)
 		h.writeSelectionError(w, err, host)
 		return
 	}
@@ -927,6 +939,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.inflight.release(retryBackend.MachineID)
 		h.cnt.tokenErrors.Add(1)
+		w.Header().Del(HeaderMachineID)
 		http.Error(w, "traffic token unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -934,7 +947,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.cnt.tokenStaleServes.Add(1)
 	}
 	w.Header().Set(HeaderMachineID, retryBackend.MachineID)
-	if terminal := h.tryServe(w, r, retryBackend, retryCred, false, false); terminal == retryForbidden {
+	if terminal := h.tryServe(w, r, retryBackend, retryCred, retryStale, false); terminal == retryForbidden {
+		w.Header().Del(HeaderMachineID)
 		http.Error(w, "agent proxy rejected request", http.StatusForbidden)
 	}
 }
@@ -1068,6 +1082,7 @@ func (h *Handler) tryServe(
 				if !tracker.started() {
 					// body 已消耗的中段失败：不可回落重放，显式 502
 					//（不可静默 200 空回；拨号期失败已在上分支回落）。
+					w.Header().Del(HeaderMachineID)
 					w.WriteHeader(http.StatusBadGateway)
 				}
 			}

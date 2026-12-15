@@ -169,6 +169,10 @@ func (a *API) prewarmImage(w http.ResponseWriter, r *http.Request) {
 	intentRaw, _ := json.Marshal(prewarmIntent{ImageRef: body.ImageRef, NodePool: body.NodePool, NodeIDs: body.NodeIDs})
 	idemKey := r.Header.Get("Idempotency-Key")
 	if replay, targets, err := a.store.FindPrewarmReplay(r.Context(), project, idemKey, intentRaw); err != nil {
+		if errors.Is(err, store.ErrRequestConflict) {
+			writeErr(w, 409, err.Error())
+			return
+		}
 		writeInternalErr(w, r, err)
 		return
 	} else if replay != nil {
@@ -435,6 +439,10 @@ func (a *API) createImagePin(w http.ResponseWriter, r *http.Request) {
 	intentRaw, _ := json.Marshal(body)
 	idemKey := r.Header.Get("Idempotency-Key")
 	if replay, ok, err := a.store.FindImagePinReplay(r.Context(), project, idemKey, intentRaw); err != nil {
+		if errors.Is(err, store.ErrRequestConflict) {
+			writeErr(w, 409, err.Error())
+			return
+		}
 		writeInternalErr(w, r, err)
 		return
 	} else if ok {

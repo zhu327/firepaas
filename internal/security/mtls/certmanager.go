@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -141,6 +142,14 @@ func (m *CertManager) reload() error {
 		}
 		cert.Leaf = leaf
 	}
+	// 有效期门禁：过期/未生效的新证书装载后只会让对端握手全量失败；
+	// 拒绝替换并保留当前证书（首次加载则启动失败 fail-closed）。
+	now := time.Now()
+	if now.Before(cert.Leaf.NotBefore) || now.After(cert.Leaf.NotAfter) {
+		return fmt.Errorf("certificate %s not currently valid (not_before=%s not_after=%s)",
+			m.certFile, cert.Leaf.NotBefore.Format(time.RFC3339), cert.Leaf.NotAfter.Format(time.RFC3339))
+	}
+	m.warnInsecureKeyPerms()
 	expiry := cert.Leaf.NotAfter
 	m.mu.Lock()
 	m.current = &cert
@@ -150,4 +159,16 @@ func (m *CertManager) reload() error {
 		m.hook(expiry)
 	}
 	return nil
+}
+
+// warnInsecureKeyPerms 对私钥文件权限过宽（组/其他可读）告警。只告警不
+// 拒绝加载：存量部署的宽权限文件不应因升级而启动失败，但风险必须可见。
+func (m *CertManager) warnInsecureKeyPerms() {
+	info, err := os.Stat(m.keyFile)
+	if err != nil {
+		return
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		m.logger.Warn("TLS 私钥文件权限过宽（建议 0600）", "key", m.keyFile, "mode", info.Mode().Perm().String())
+	}
 }

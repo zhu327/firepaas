@@ -15,8 +15,46 @@ import (
 	"github.com/zhu327/firepaas/internal/controlplane/store"
 	pb "github.com/zhu327/firepaas/shared/gen/agent/v1"
 	"github.com/zhu327/firepaas/shared/pkg/id"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 )
+
+// preDispatchFence 是 snapshot/fork/rescue 的派发前 fence 预检（与
+// create/lifecycle 同口径）：PG 查询错误返回 err 供回队重试；机器行消失、
+// 已删除或 fence 漂移时终态收敛（FAILED/SUPERSEDED）并返回 done=true，
+// 调用方不得再发起 RPC。snapshot 引用释放由各路径按 acquired 时机负责。
+func (c *Controller) preDispatchFence(ctx context.Context, op store.Operation) (bool, error) {
+	m, err := c.store.GetMachine(ctx, op.MachineID)
+	if err != nil {
+		return false, err // PG 抖动：requeue 重试（不能误判终态）
+	}
+	if m == nil {
+		_ = c.store.CompleteOperation(ctx, op.ID, "FAILED", nil, "machine gone")
+		return true, nil
+	}
+	if m.DesiredState == "DELETED" {
+		_ = c.store.CompleteOperation(ctx, op.ID, "SUPERSEDED", nil,
+			"machine deleted; dropping stale snapshot operation (no dispatch)")
+		return true, nil
+	}
+	if c.supersedeIfFenceDrift(ctx, op, m) {
+		return true, nil
+	}
+	return false, nil
+}
+
+// permanentAgentFailure 把永久性 agent 错误终态化（FAILED），避免
+// PENDING↔CLAIMED 无限重试；暂时性错误由调用方返回 err 回队。
+// 注：snapshots schema 无 FAILED 状态；终态失败的 CREATING/DELETING 业务行
+// 保留原态，由显式 DELETE（含 v1.4-A re-key 重试）收敛清理。
+func (c *Controller) permanentAgentFailure(ctx context.Context, op store.Operation, err error) bool {
+	if !isPermanentAgentError(err) {
+		return false
+	}
+	_ = c.store.CompleteOperation(ctx, op.ID, "FAILED", nil, err.Error())
+	return true
+}
 
 // processSnapshot 处理 kind ∈ {snapshot_create, snapshot_delete} 的操作。
 func (c *Controller) processSnapshot(ctx context.Context, op store.Operation) error {
@@ -36,6 +74,11 @@ func (c *Controller) processSnapshotCreate(ctx context.Context, op store.Operati
 		_ = c.store.CompleteOperation(ctx, op.ID, "FAILED", nil, err.Error())
 		return err
 	}
+	if done, err := c.preDispatchFence(ctx, op); err != nil {
+		return err
+	} else if done {
+		return nil
+	}
 	client := c.clientForNodeID(op.DispatchNodeID)
 	if client == nil {
 		return fmt.Errorf("no agent client for node %s", op.DispatchNodeID)
@@ -45,6 +88,9 @@ func (c *Controller) processSnapshotCreate(ctx context.Context, op store.Operati
 	info, err := snapClient.CreateSnapshot(rpcCtx, &req)
 	cancel()
 	if err != nil {
+		if c.permanentAgentFailure(ctx, op, err) {
+			return err
+		}
 		return fmt.Errorf("agent create snapshot: %w", err)
 	}
 	checksum := checksumOf(info)
@@ -139,8 +185,15 @@ func (c *Controller) processSnapshotDelete(ctx context.Context, op store.Operati
 		err := snapClient.DeleteSnapshot(rpcCtx, &req)
 		cancel()
 		if err != nil {
-			// agent 暂不可达：保持 DELETING，等 next cycle 重试。
-			return err
+			switch {
+			case status.Code(err) == codes.NotFound:
+				// agent 侧已无此产物：删除目标达成，收敛到 DELETED。
+			case c.permanentAgentFailure(ctx, op, err):
+				return err
+			default:
+				// agent 暂不可达：保持 DELETING，等 next cycle 重试。
+				return err
+			}
 		}
 	} else {
 		// Missing client is a transient reachability/configuration condition. Keep
@@ -463,12 +516,27 @@ func (c *Controller) processFork(ctx context.Context, op store.Operation) error 
 		c.releaseSnapshotReferenceOnFailure(ctx, req.GetSnapshotId(), op.ID)
 		return err
 	}
+	// fence 预检：目标机器已被删除或 fence 漂移时不得派发 fork；
+	// CreateForkMachineAndEnqueue 已在入队事务中写入 snapshot_references，
+	// 终态收敛须同步释放引用（与 processRescue 同口径）。
+	if done, err := c.preDispatchFence(ctx, op); err != nil {
+		return err
+	} else if done {
+		c.releaseSnapshotReferenceOnFailure(ctx, req.GetSnapshotId(), op.ID)
+		return nil
+	}
 	if err := c.store.AcquireSnapshotReference(ctx, req.GetSnapshotId(), op.ID, "fork"); err != nil {
 		return err
 	}
 	snap, err := c.store.GetSnapshot(ctx, req.GetSnapshotId())
-	if err != nil || snap == nil {
-		return fmt.Errorf("snapshot %s unavailable during fork", req.GetSnapshotId())
+	if err != nil {
+		return err // PG 抖动：requeue 重试（引用保持）
+	}
+	if snap == nil {
+		err := fmt.Errorf("snapshot %s unavailable during fork", req.GetSnapshotId())
+		_ = c.store.CompleteOperation(ctx, op.ID, "FAILED", nil, err.Error())
+		c.releaseSnapshotReferenceOnFailure(ctx, req.GetSnapshotId(), op.ID)
+		return err
 	}
 	if snap.Status != "READY" || snap.Integrity == "MISSING" || snap.Integrity == "CORRUPT" {
 		err := fmt.Errorf("snapshot cannot be forked: status=%s integrity=%s", snap.Status, snap.Integrity)
@@ -497,15 +565,25 @@ func (c *Controller) processFork(ctx context.Context, op store.Operation) error 
 	resp, err := snapClient.ForkSnapshot(rpcCtx, &req)
 	cancel()
 	if err != nil {
+		if c.permanentAgentFailure(ctx, op, err) {
+			c.releaseSnapshotReferenceOnFailure(ctx, req.GetSnapshotId(), op.ID)
+			return err
+		}
 		return fmt.Errorf("agent fork snapshot: %w", err)
 	}
 	if resp.GetMachine() == nil {
-		return fmt.Errorf("agent fork returned no machine")
+		err := fmt.Errorf("agent fork returned no machine")
+		_ = c.store.CompleteOperation(ctx, op.ID, "FAILED", nil, err.Error())
+		c.releaseSnapshotReferenceOnFailure(ctx, req.GetSnapshotId(), op.ID)
+		return err
 	}
 	if resp.GetMachine().GetExecutionId() != req.GetExecutionId() ||
 		resp.GetMachine().GetGeneration() != req.GetGeneration() {
-		return fmt.Errorf("agent fork returned stale identity: execution=%q generation=%d",
+		err := fmt.Errorf("agent fork returned stale identity: execution=%q generation=%d",
 			resp.GetMachine().GetExecutionId(), resp.GetMachine().GetGeneration())
+		_ = c.store.CompleteOperation(ctx, op.ID, "FAILED", nil, err.Error())
+		c.releaseSnapshotReferenceOnFailure(ctx, req.GetSnapshotId(), op.ID)
+		return err
 	}
 	// 新 machine 行（EPHEMERAL/DEBUG 语义由 API 层写 desired/expiry；这里
 	// 只记录 fork 结果）。
@@ -634,6 +712,14 @@ func (c *Controller) processRescue(ctx context.Context, op store.Operation) erro
 	if err := c.store.AcquireSnapshotReference(ctx, req.GetSnapshotId(), op.ID, "restore"); err != nil {
 		return err
 	}
+	// fence 预检：目标机器 fence 已漂移/被删时不得派发 restore（会把已删除
+	// 或已换代的机器错误复活到旧 execution）；终态须释放快照引用。
+	if done, err := c.preDispatchFence(ctx, op); err != nil {
+		return err
+	} else if done {
+		c.releaseSnapshotReferenceOnFailure(ctx, req.GetSnapshotId(), op.ID)
+		return nil
+	}
 	client := c.clientForNodeID(op.DispatchNodeID)
 	if client == nil {
 		return fmt.Errorf("no agent client for node %s", op.DispatchNodeID)
@@ -643,7 +729,10 @@ func (c *Controller) processRescue(ctx context.Context, op store.Operation) erro
 		return err
 	}
 	if snap == nil {
-		return fmt.Errorf("snapshot %s disappeared during rescue", req.GetSnapshotId())
+		err := fmt.Errorf("snapshot %s disappeared during rescue", req.GetSnapshotId())
+		_ = c.store.CompleteOperation(ctx, op.ID, "FAILED", nil, err.Error())
+		c.releaseSnapshotReferenceOnFailure(ctx, req.GetSnapshotId(), op.ID)
+		return err
 	}
 	if snap.Status != "READY" || snap.Integrity == "MISSING" || snap.Integrity == "CORRUPT" {
 		err := fmt.Errorf("snapshot cannot be restored: status=%s integrity=%s", snap.Status, snap.Integrity)
@@ -692,6 +781,10 @@ func (c *Controller) processRescue(ctx context.Context, op store.Operation) erro
 	resp, err := snapClient.RestoreSnapshot(rpcCtx, &req)
 	cancel()
 	if err != nil {
+		if c.permanentAgentFailure(ctx, op, err) {
+			c.releaseSnapshotReferenceOnFailure(ctx, req.GetSnapshotId(), op.ID)
+			return err
+		}
 		return fmt.Errorf("agent restore snapshot: %w", err)
 	}
 	if resp.GetMachine() == nil {

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 
 	"github.com/zhu327/firepaas/internal/controlplane/store"
@@ -54,12 +55,16 @@ func (c *Controller) recordEgressAudit(
 		})
 	}
 	bucketsJSON, _ := json.Marshal(buckets)
-	project := "dev"
-	if pg != nil {
-		if app, err := c.store.GetApp(ctx, pg.AppID); err == nil && app != nil {
-			project = app.ProjectID
-		}
+	// 项目归因失败不得记到 "dev"：返回错误由调用方记日志并放弃本轮摘要
+	// （拒绝计数为单调聚合上报，下一轮 reconcile 会重新上报）。
+	app, err := c.store.GetApp(ctx, pg.AppID)
+	if err != nil {
+		return fmt.Errorf("resolve project for egress audit: %w", err)
 	}
+	if app == nil {
+		return fmt.Errorf("app %s not found for egress audit", pg.AppID)
+	}
+	project := app.ProjectID
 	return c.store.UpsertEgressDenySummary(ctx, store.EgressDenySummary{
 		ProjectID:          project,
 		AppID:              pg.AppID,

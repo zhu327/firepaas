@@ -641,6 +641,23 @@ func orDefault(s, def string) string {
 	return s
 }
 
+// tsHead19 取 RFC3339 时间串前 19 字节（YYYY-MM-DDTHH:MM:SS）；短/空串
+// （API 异常数据）原样返回，禁止切片越界 panic。
+func tsHead19(s string) string {
+	if len(s) >= 19 {
+		return s[:19]
+	}
+	return s
+}
+
+// tsClock 取 RFC3339 时间串的时钟段 [11:19]；长度不足时原样返回。
+func tsClock(s string) string {
+	if len(s) >= 19 {
+		return s[11:19]
+	}
+	return s
+}
+
 // do 发起普通（非流式）请求，使用 30s 响应头超时的共享客户端。
 // 长轮询/内部读取直调 doRequest（longClient/emit=false），不经此 wrapper。
 func do(method, path string, body, out any) error {

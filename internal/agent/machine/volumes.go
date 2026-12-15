@@ -510,7 +510,12 @@ func (a *Adapter) checkedVolumeInstance(
 ) (*instances.Instance, error) {
 	inst, err := a.instances.GetInstance(ctx, machineID)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s", ErrMachineNotFound, machineID)
+		// 仅确证不存在才归一为 ErrMachineNotFound（终态）；瞬时错误
+		// （ctx/IO）保留原样向上返回可重试，不得误判终态。
+		if errors.Is(err, instances.ErrNotFound) {
+			return nil, fmt.Errorf("%w: %s", ErrMachineNotFound, machineID)
+		}
+		return nil, fmt.Errorf("get instance %s: %w", machineID, err)
 	}
 	if err := checkExecution(inst.Tags, executionID, machineID); err != nil {
 		return nil, err

@@ -21,6 +21,34 @@ func TestRequiredFeaturesForDeploymentInvalidEgressFailsClosed(t *testing.T) {
 	}
 }
 
+// restart/recreate/create 共用的 deployment→spec 还原必须带 health 与
+// egress：任一路径漏还原都会让换代副本丢失探针或 egress 策略。
+func TestApplyDeploymentHealthEgress(t *testing.T) {
+	dep := &store.Deployment{
+		HealthCheck:  []byte(`{"type":"HTTP","target":"http://127.0.0.1:8080/health","interval_seconds":5,"timeout_seconds":2,"unhealthy_threshold":3}`),
+		EgressPolicy: []byte(`{"mode":"DENY_ALL","policy_generation":2}`),
+		AutoStandby:  []byte(`{"enabled":true,"idle_timeout_seconds":60}`),
+		Services:     []store.ServiceSpec{{Name: "web", InternalPort: 8080}},
+		Generation:   2,
+	}
+	spec := &pb.MachineSpec{Network: &pb.NetworkSpec{IngressPort: 8080}}
+	applyDeploymentSpecExtras(dep, spec)
+	if err := applyDeploymentHealthEgress(dep, spec); err != nil {
+		t.Fatalf("apply health/egress: %v", err)
+	}
+	if spec.GetHealthCheck() == nil || spec.GetHealthCheck().GetTarget() != "http://127.0.0.1:8080/health" {
+		t.Fatalf("health check not restored: %+v", spec.GetHealthCheck())
+	}
+	if spec.GetNetwork().GetEgress() == nil || spec.GetNetwork().GetEgress().GetMode() != pb.EgressPolicySpec_DENY_ALL {
+		t.Fatalf("egress policy not restored: %+v", spec.GetNetwork().GetEgress())
+	}
+	// 坏 egress JSON 必须报错（create/restart 的 fail-closed 入口依赖此错误）。
+	bad := &store.Deployment{EgressPolicy: []byte(`{"mode":`)}
+	if err := applyDeploymentHealthEgress(bad, &pb.MachineSpec{}); err == nil {
+		t.Fatal("expected error for corrupt egress policy")
+	}
+}
+
 func TestIsPermanentAgentError(t *testing.T) {
 	permanent := []codes.Code{
 		codes.InvalidArgument,

@@ -505,10 +505,11 @@ func TestNormalizeVethCIDR(t *testing.T) {
 
 // fakeBackend 记录 slot 后端调用，替代 nft/eBPF 真实内核操作。
 type fakeBackend struct {
-	mu       sync.Mutex
-	node     int
-	attach   []SlotRef
-	detached []SlotRef
+	mu            sync.Mutex
+	node          int
+	attach        []SlotRef
+	detached      []SlotRef
+	egressApplied []api.PolicySnapshot
 }
 
 func (f *fakeBackend) EnsureNode(context.Context) error {
@@ -534,7 +535,14 @@ func (f *fakeBackend) DetachSlot(_ context.Context, ref SlotRef) error {
 
 func (f *fakeBackend) EnsureSlotNAT(context.Context, SlotRef) error { return nil }
 
-func (f *fakeBackend) ApplyEgress(context.Context, SlotRef, *api.PolicySnapshot) error { return nil }
+func (f *fakeBackend) ApplyEgress(_ context.Context, _ SlotRef, snap *api.PolicySnapshot) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if snap != nil {
+		f.egressApplied = append(f.egressApplied, *snap)
+	}
+	return nil
+}
 
 // fakeIP 把 ip/sysctl 影子到临时目录（非 root 单测不触主机网络/内核）：
 // `netns list` 输出由 netnsList 决定，其余命令一律成功并记录到返回的 log
@@ -652,4 +660,47 @@ func TestReconcileReleasesBackendWhenNetnsGone(t *testing.T) {
 	if reloaded.Count() != 0 {
 		t.Fatalf("persisted state still has %d slots", reloaded.Count())
 	}
+}
+
+// TAP 变更（execution 更替生成新 TAP）时 Reconcile 先 release 旧 slot
+// （删后端 egress 映射）再重挂载；持久化 egress 策略必须带到新 slot 并
+// 重新应用后端，不得在重建后静默丢失（fail-open）。
+func TestReconcileTapChangePreservesEgress(t *testing.T) {
+	const idx = 7
+	ipLog := fakeIP(t, fmt.Sprintf("fp-slot-%d\n", idx))
+	state := filepath.Join(t.TempDir(), "slots.json")
+	fb := &fakeBackend{}
+	m, err := New(Config{SubnetCIDR: "10.100.0.0/24", StatePath: state, Backend: fb})
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := api.PolicySnapshot{Mode: "deny_all", Generation: 3}
+	m.slots["m1"] = Slot{
+		Index: idx, MachineID: "m1", Tap: "hype-old", GuestIP: "10.100.0.11",
+		GuestIP6: "fd7a:9a55:1::5", Egress: policy,
+	}
+	// live TAP 已变更为另一个仍存在于 root ns 的接口（lo 在任何 Linux 均存在）。
+	if err := m.Reconcile(context.Background(), []api.LiveInstance{{
+		MachineID: "m1", Tap: "lo", GuestIP: "10.100.0.12", GuestIP6: "fd7a:9a55:1::6",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	s, ok := m.SlotFor("m1")
+	if !ok {
+		t.Fatal("slot must be re-attached after TAP change")
+	}
+	if s.Egress.Mode != "deny_all" || s.Egress.Generation != 3 {
+		t.Fatalf("egress policy lost on TAP rebuild: %+v", s.Egress)
+	}
+	// release 删过旧映射后，新 slot 必须重新 ApplyEgress。
+	found := false
+	for _, applied := range fb.egressApplied {
+		if applied.Mode == "deny_all" && applied.Generation == 3 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("egress not re-applied after re-attach; applied=%+v", fb.egressApplied)
+	}
+	_ = ipLog
 }

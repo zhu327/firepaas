@@ -70,10 +70,25 @@ func WithRuntimeLimits(maxSessions int, maxBytes int64, maxDuration, idleTimeout
 // sessionSem 限制并发 guest 会话数（v1.2-C：100 次建立/断开后资源回到基线）。
 type sessionSem chan struct{}
 
-// maxRuntimeSessionsPerMachine（W3.2）：单 machine 并发 Exec/CopyTo 上限。
+// maxRuntimeSessionsPerMachine（W3.2）：单 machine 并发 Exec/CopyTo/CopyFrom 上限。
 // 全局上限 16（runtimeLimits）；单租户 4 会话即封顶，剩余容量留给其他租户。
 // 可调常量：改动需同步更新 RuntimeAccessStats 注释与单测。
 const maxRuntimeSessionsPerMachine = 4
+
+// accessOpCounters 是单类运行时通道（exec/copy-to/copy-from）的四维准入计数。
+type accessOpCounters struct {
+	allowed            atomic.Uint64
+	deniedDisabled     atomic.Uint64
+	deniedMachineLimit atomic.Uint64
+	deniedSessionLimit atomic.Uint64
+}
+
+func (c *accessOpCounters) recordInto(out map[string]uint64, prefix string) {
+	out[prefix+"\x00allow"] = c.allowed.Load()
+	out[prefix+"\x00disabled"] = c.deniedDisabled.Load()
+	out[prefix+"\x00machine_limit"] = c.deniedMachineLimit.Load()
+	out[prefix+"\x00session_limit"] = c.deniedSessionLimit.Load()
+}
 
 // runtimeAccessCounters（W3.2）：运行时通道允许/拒绝计数。
 // Prometheus 导出名冻结为 firepaas_agent_runtime_access_total{op,decision}，
@@ -81,14 +96,9 @@ const maxRuntimeSessionsPerMachine = 4
 // 是 Phase2（需改 cmd/agentd/main.go，本波次 allowlist 之外）；本包只提供
 // 内存计数 + RuntimeAccessStats 快照。
 type runtimeAccessCounters struct {
-	execAllowed              atomic.Uint64
-	execDeniedDisabled       atomic.Uint64
-	execDeniedMachineLimit   atomic.Uint64
-	execDeniedSessionLimit   atomic.Uint64
-	copyToAllowed            atomic.Uint64
-	copyToDeniedDisabled     atomic.Uint64
-	copyToDeniedMachineLimit atomic.Uint64
-	copyToDeniedSessionLimit atomic.Uint64
+	exec     accessOpCounters
+	copyTo   accessOpCounters
+	copyFrom accessOpCounters
 }
 
 // RuntimeAccessStats 返回运行时通道计数快照（key 形如 "exec\x00allow"）。
@@ -96,16 +106,53 @@ type runtimeAccessCounters struct {
 // machine_limit/session_limit = 对应拒绝），不随会话最终成败变化；会话级
 // 失败见审计日志（decision=error）。
 func (s *Server) RuntimeAccessStats() map[string]uint64 {
-	return map[string]uint64{
-		"exec\x00allow":            s.runtimeAccess.execAllowed.Load(),
-		"exec\x00disabled":         s.runtimeAccess.execDeniedDisabled.Load(),
-		"exec\x00machine_limit":    s.runtimeAccess.execDeniedMachineLimit.Load(),
-		"exec\x00session_limit":    s.runtimeAccess.execDeniedSessionLimit.Load(),
-		"copy-to\x00allow":         s.runtimeAccess.copyToAllowed.Load(),
-		"copy-to\x00disabled":      s.runtimeAccess.copyToDeniedDisabled.Load(),
-		"copy-to\x00machine_limit": s.runtimeAccess.copyToDeniedMachineLimit.Load(),
-		"copy-to\x00session_limit": s.runtimeAccess.copyToDeniedSessionLimit.Load(),
+	out := make(map[string]uint64, 12)
+	s.runtimeAccess.exec.recordInto(out, "exec")
+	s.runtimeAccess.copyTo.recordInto(out, "copy-to")
+	s.runtimeAccess.copyFrom.recordInto(out, "copy-from")
+	return out
+}
+
+// admitRuntimeSession 是 Exec/CopyTo/CopyFrom 共用的三段式准入：
+// 节点总开关 → per-machine 会话上限 → 全局会话上限。返回单次合并 release；
+// 任一步失败由本函数释放已占槽位、递增计数并回调 auditDeny。
+func (s *Server) admitRuntimeSession(
+	ctx context.Context,
+	machineID string,
+	c *accessOpCounters,
+	disabledMsg string,
+	auditDeny func(stage, msg string),
+) (func(), error) {
+	if !s.allowExec {
+		c.deniedDisabled.Add(1)
+		if auditDeny != nil {
+			auditDeny("disabled", disabledMsg)
+		}
+		return nil, status.Error(codes.PermissionDenied, disabledMsg)
 	}
+	releaseMachine, ok := s.acquireMachineSlot(machineID)
+	if !ok {
+		const msg = "per-machine runtime session limit reached"
+		c.deniedMachineLimit.Add(1)
+		if auditDeny != nil {
+			auditDeny("machine_limit", msg)
+		}
+		return nil, status.Error(codes.ResourceExhausted, msg)
+	}
+	releaseGlobal, err := s.acquire(ctx)
+	if err != nil {
+		releaseMachine()
+		c.deniedSessionLimit.Add(1)
+		if auditDeny != nil {
+			auditDeny("session_limit", "runtime session limit reached")
+		}
+		return nil, err
+	}
+	c.allowed.Add(1)
+	return func() {
+		releaseGlobal()
+		releaseMachine()
+	}, nil
 }
 
 // acquireMachineSlot 占用一个 per-machine 会话槽；满时返回 ok=false。
@@ -433,33 +480,18 @@ func (s *Server) Exec(stream pb.MachineService_ExecServer) error {
 	}
 	requestHash := hashRequest(open)
 
-	// W3.2：节点总开关（mutation claim 之前拒绝，不烧 operation_id）。
-	if !s.allowExec {
-		s.runtimeAccess.execDeniedDisabled.Add(1)
-		s.auditExec(open.MachineId, open.ExecutionId, open.Command, open.Env,
-			"deny", "disabled by node policy (FIREPAAS_AGENT_ALLOW_EXEC=0)", 0, 0)
-		return status.Error(codes.PermissionDenied, "exec disabled by node policy")
-	}
-	releaseMachine, ok := s.acquireMachineSlot(open.MachineId)
-	if !ok {
-		s.runtimeAccess.execDeniedMachineLimit.Add(1)
-		s.auditExec(open.MachineId, open.ExecutionId, open.Command, open.Env,
-			"deny", "per-machine runtime session limit reached", 0, 0)
-		return status.Error(codes.ResourceExhausted, "per-machine runtime session limit reached")
-	}
-	defer releaseMachine()
-
-	release, err := s.acquire(stream.Context())
+	// W3.2：统一三段式准入（mutation claim 之前拒绝，不烧 operation_id）。
+	release, err := s.admitRuntimeSession(stream.Context(), open.MachineId, &s.runtimeAccess.exec,
+		"exec disabled by node policy", func(stage, msg string) {
+			if stage == "disabled" {
+				msg = "disabled by node policy (FIREPAAS_AGENT_ALLOW_EXEC=0)"
+			}
+			s.auditExec(open.MachineId, open.ExecutionId, open.Command, open.Env, "deny", msg, 0, 0)
+		})
 	if err != nil {
-		s.runtimeAccess.execDeniedSessionLimit.Add(1)
-		s.auditExec(open.MachineId, open.ExecutionId, open.Command, open.Env,
-			"deny", "runtime session limit reached", 0, 0)
 		return err
 	}
 	defer release()
-	// 准入完成：allow 计 admission 决策而非会话结果（后续 dial/exec 失败由
-	// 审计 decision=error 表达，不落到 deny 标签）。
-	s.runtimeAccess.execAllowed.Add(1)
 
 	created, _ := json.Marshal(map[string]string{"status": "created", "execution_id": open.ExecutionId})
 	claimed, claimErr := mutation.ClaimExec(
@@ -595,30 +627,17 @@ func (s *Server) CopyTo(stream pb.MachineService_CopyToServer) error {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	// W3.2：节点总开关（mutation claim 之前拒绝，不烧 operation_id）。
-	if !s.allowExec {
-		s.runtimeAccess.copyToDeniedDisabled.Add(1)
-		s.auditRuntime("cp-to", open.MachineId, open.ExecutionId, pathDigest(open.Path), 0, 0,
-			errors.New("copy disabled by node policy"))
-		return status.Error(codes.PermissionDenied, "copy disabled by node policy")
-	}
-	releaseMachine, ok := s.acquireMachineSlot(open.MachineId)
-	if !ok {
-		s.runtimeAccess.copyToDeniedMachineLimit.Add(1)
-		s.auditRuntime("cp-to", open.MachineId, open.ExecutionId, pathDigest(open.Path), 0, 0,
-			errors.New("per-machine runtime session limit reached"))
-		return status.Error(codes.ResourceExhausted, "per-machine runtime session limit reached")
-	}
-	defer releaseMachine()
-
-	release, err := s.acquire(stream.Context())
+	// W3.2：统一三段式准入（mutation claim 之前拒绝，不烧 operation_id）。
+	release, err := s.admitRuntimeSession(stream.Context(), open.MachineId, &s.runtimeAccess.copyTo,
+		"copy disabled by node policy", func(stage, msg string) {
+			if stage != "session_limit" {
+				s.auditRuntime("cp-to", open.MachineId, open.ExecutionId, pathDigest(open.Path), 0, 0, errors.New(msg))
+			}
+		})
 	if err != nil {
-		s.runtimeAccess.copyToDeniedSessionLimit.Add(1)
 		return err
 	}
 	defer release()
-	// 准入完成：allow 记 admission 决策（与 Exec 同口径）。
-	s.runtimeAccess.copyToAllowed.Add(1)
 
 	ctx, cancel, touch := s.runtimeBoundary(stream.Context())
 	defer cancel()
@@ -781,7 +800,15 @@ func (s *Server) CopyFrom(req *pb.CopyFromRequest, stream pb.MachineService_Copy
 	if err := machine.ValidateGuestFilePath(req.Path); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
-	release, err := s.acquire(stream.Context())
+
+	// 与 CopyTo 同口径准入：节点总开关 + per-machine 会话上限 + 全局会话上限。
+	// CopyFrom 读 guest 文件，不得绕过 FIREPAAS_AGENT_ALLOW_EXEC 与单机预算。
+	release, err := s.admitRuntimeSession(stream.Context(), req.MachineId, &s.runtimeAccess.copyFrom,
+		"copy disabled by node policy", func(stage, msg string) {
+			if stage != "session_limit" {
+				s.auditRuntime("cp-from", req.MachineId, req.ExecutionId, pathDigest(req.Path), 0, 0, errors.New(msg))
+			}
+		})
 	if err != nil {
 		return err
 	}

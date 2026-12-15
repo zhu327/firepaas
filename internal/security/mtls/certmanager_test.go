@@ -151,6 +151,33 @@ func TestCertManagerCorruptReloadKeepsOldCertificate(t *testing.T) {
 	}
 }
 
+// 已过期新证书：reload 必须拒绝并保留旧证书（不得装载后让握手全量失败）。
+func TestCertManagerExpiredReloadKeepsOldCertificate(t *testing.T) {
+	dir := t.TempDir()
+	certFile, keyFile := writeTestCert(t, dir, "good", time.Now().Add(24*time.Hour))
+	cm, err := NewCertManager(certFile, keyFile, 0, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cm.Close()
+
+	// writeTestCert 把 NotAfter 设为过去：覆盖同一路径模拟过期轮换。
+	writeTestCert(t, dir, "expired", time.Now().Add(-time.Hour))
+	if err := cm.reload(); err == nil {
+		t.Fatal("expired certificate must fail reload")
+	}
+	current, err := cm.GetCertificate(&tls.ClientHelloInfo{})
+	if err != nil || certCN(t, current) != "good" {
+		t.Fatalf("expired reload must keep old cert: %v %v", certCN(t, current), err)
+	}
+	// 过期证书作首次加载：启动必须 fail-closed，不静默服务坏证书。
+	dir2 := t.TempDir()
+	badCert, badKey := writeTestCert(t, dir2, "expired", time.Now().Add(-time.Hour))
+	if _, err := NewCertManager(badCert, badKey, 0, nil, nil); err == nil {
+		t.Fatal("expired initial certificate must fail closed")
+	}
+}
+
 // 后台 ticker 路径：短周期重载，轮询观察换证（带截止，非裸 sleep 断言）。
 func TestCertManagerBackgroundReload(t *testing.T) {
 	dir := t.TempDir()

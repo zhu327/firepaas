@@ -612,6 +612,53 @@ func TestRouteCacheRevisionGuard(t *testing.T) {
 	}
 }
 
+// 墓碑守卫：权威删除写下的墓碑（Value==nil，保留高水位）必须拒绝随后到到
+// 的低 revision 正向重放（旧 backend 不得复活）；Invalidate 同样不得抹掉高水位。
+func TestRouteCacheTombstoneRevisionGuard(t *testing.T) {
+	rc := NewRouteCache(5*time.Second, 60*time.Second)
+	now := time.Now()
+	rc.nowFn = func() time.Time { return now }
+	mkRoute := func(rev int64, machine string) *catalog.Route {
+		return &catalog.Route{Revision: rev, Backends: []catalog.Backend{{MachineID: machine}}}
+	}
+	loaderRev := func(rev int64, machine string) Load {
+		return func(ctx context.Context, key string) (any, error) { return mkRoute(rev, machine), nil }
+	}
+	notFound := func(ctx context.Context, key string) (any, error) { return nil, ErrNotFound }
+
+	// rev 5 正向入缓存，随后权威删除 → 墓碑保留 rev 5。
+	if _, _, err := rc.Get(context.Background(), "h", loaderRev(5, "m-new")); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(6 * time.Second) // 过 fresh
+	if v, _, err := rc.Get(context.Background(), "h", notFound); v != nil || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("authoritative delete must tombstone: v=%v err=%v", v, err)
+	}
+	// 负缓存过期后回源拿到重放的 rev 3 正向投影：必须被墓碑拒绝、按删除处理。
+	now = now.Add(6 * time.Second)
+	v, _, err := rc.Get(context.Background(), "h", loaderRev(3, "m-stale"))
+	if v != nil || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("low-rev replay after tombstone must stay deleted: v=%v err=%v", v, err)
+	}
+	if rc.RevisionRejects() != 1 {
+		t.Fatalf("reject counter = %d, want 1", rc.RevisionRejects())
+	}
+	// 更高 revision 的新建路由可正常复活（host 重建语义）。
+	now = now.Add(6 * time.Second)
+	if v, _, err := rc.Get(context.Background(), "h", loaderRev(6, "m-reborn")); err != nil || v.(*catalog.Route).Backends[0].MachineID != "m-reborn" {
+		t.Fatalf("higher revision must apply after tombstone: v=%v err=%v", v, err)
+	}
+	// Invalidate 不抹高水位：失效后低 revision 重放仍被拒绝。
+	rc.Invalidate("h")
+	v, _, err = rc.Get(context.Background(), "h", loaderRev(4, "m-stale"))
+	if v != nil || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("low-rev replay after Invalidate must stay deleted: v=%v err=%v", v, err)
+	}
+	if rc.RevisionRejects() != 2 {
+		t.Fatalf("reject counter = %d, want 2", rc.RevisionRejects())
+	}
+}
+
 // D-2 与 serve-stale 正交：回源失败（非低 revision）时 stale 窗口内
 // last-known-good 照常服务，不受 revision 守卫影响；旧投影升级路径
 // （缓存 rev=0 的旧条目 vs 新 revision 发布）必须能前进。

@@ -404,6 +404,46 @@ func TestCopyToDisabledByNodePolicy(t *testing.T) {
 	}
 }
 
+// CopyFrom 与 CopyTo 同口径：节点开关关闭时直接 PermissionDenied 并计数。
+func TestCopyFromDisabledByNodePolicy(t *testing.T) {
+	s := runtimeServer(t)
+	s.allowExec = false
+	err := s.CopyFrom(&pb.CopyFromRequest{MachineId: "m1", ExecutionId: "exec-1", Path: "/tmp/file"},
+		&copyFromRecorder{ctx: context.Background()})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("want PermissionDenied when copy disabled, got %v", err)
+	}
+	if got := s.RuntimeAccessStats()["copy-from\x00disabled"]; got != 1 {
+		t.Fatalf("copy-from disabled counter = %d, want 1", got)
+	}
+}
+
+// CopyFrom 计入 per-machine 会话预算：单机槽位占满时被拒绝。
+func TestCopyFromPerMachineLimit(t *testing.T) {
+	s := runtimeServer(t)
+	var releases []func()
+	for i := 0; i < maxRuntimeSessionsPerMachine; i++ {
+		rel, ok := s.acquireMachineSlot("m1")
+		if !ok {
+			t.Fatalf("slot %d should be acquired", i)
+		}
+		releases = append(releases, rel)
+	}
+	defer func() {
+		for _, rel := range releases {
+			rel()
+		}
+	}()
+	err := s.CopyFrom(&pb.CopyFromRequest{MachineId: "m1", ExecutionId: "exec-1", Path: "/tmp/file"},
+		&copyFromRecorder{ctx: context.Background()})
+	if status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("want ResourceExhausted at per-machine limit, got %v", err)
+	}
+	if got := s.RuntimeAccessStats()["copy-from\x00machine_limit"]; got != 1 {
+		t.Fatalf("copy-from machine_limit counter = %d, want 1", got)
+	}
+}
+
 // W3.2：per-machine 并发上限——单 machine 占满 4 槽后新的 Exec 被拒绝，
 // 不影响其他 machine；释放后恢复。
 func TestExecPerMachineLimit(t *testing.T) {

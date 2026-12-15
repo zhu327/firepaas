@@ -38,6 +38,13 @@ func TestPauseResumeMachine(t *testing.T) {
 	if _, err := pause(1, "", "op-bad"); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("missing execution: want InvalidArgument, got %v", err)
 	}
+	// 参数校验：generation=0 → InvalidArgument（与其它 fence 操作同口径）。
+	if _, err := pause(0, "exec-op-pause-create", "op-bad-gen"); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("zero generation pause: want InvalidArgument, got %v", err)
+	}
+	if _, err := resume(0, "exec-op-pause-create", "op-bad-gen-r"); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("zero generation resume: want InvalidArgument, got %v", err)
+	}
 	// execution 不匹配（机器是 exec-op-pause-create）→ Internal（adapter 拒绝）。
 	if _, err := pause(1, "exec-wrong", "op-wrong"); err == nil {
 		t.Fatal("stale execution pause must fail")
@@ -55,9 +62,10 @@ func TestPauseResumeMachine(t *testing.T) {
 	if err != nil || m2.GetState() != pb.MachineState_PAUSED {
 		t.Fatalf("pause replay: %v %v", m2, err)
 	}
-	// fencing：旧 generation pause 被拒。
-	if _, err := pause(0, "exec-op-pause-create", "op-pause-stale"); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("stale generation pause: want FailedPrecondition, got %v", err)
+	// fencing：旧 generation（0）pause 被拒——gen=0 先行参数校验
+	// InvalidArgument（在 fence 判定之前），拒绝语义不变。
+	if _, err := pause(0, "exec-op-pause-create", "op-pause-stale"); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("stale generation pause: want InvalidArgument, got %v", err)
 	}
 	// resume：状态 → RUNNING。
 	m, err = resume(1, "exec-op-pause-create", "op-resume-1")

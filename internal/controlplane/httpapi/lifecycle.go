@@ -10,12 +10,15 @@
 package httpapi
 
 import (
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/zhu327/firepaas/internal/controlplane/store"
 )
 
 func (a *API) enqueueLifecycle(w http.ResponseWriter, r *http.Request, kind string) {
@@ -55,15 +58,32 @@ func (a *API) enqueueLifecycle(w http.ResponseWriter, r *http.Request, kind stri
 		}
 	}
 	project, err := a.store.ProjectForApp(r.Context(), m.AppID)
-	if err != nil || project == "" {
-		project = "dev"
+	if err != nil {
+		// 项目解析失败不得把操作记到 "dev" 租户：fail closed 返回 500，
+		// 客户端重试即可（此时未入队任何操作）。
+		writeInternalErr(w, r, err)
+		return
 	}
-	// 幂等键含秒级序号：同秒重试幂等，跨秒可再次下发（如 resume 失败后重试）。
+	if project == "" {
+		writeInternalErr(w, r, fmt.Errorf("resolve project for app %s: empty project", m.AppID))
+		return
+	}
+	// 幂等键：客户端带 Idempotency-Key 头时由其确定性派生（重试命中同一 op，
+	// 不重复入队）；未带头时用随机后缀——pause/resume 不换代，纯确定性键会
+	// 让 resume 后的再次 pause 被首次 op 幂等重放吞掉，故缺省必须每次真入队。
 	opID := fmt.Sprintf("op-%s-%s-%s-%d", kind, machineID, uuid.NewString()[:8], time.Now().Unix())
+	if idemKey := r.Header.Get("Idempotency-Key"); idemKey != "" {
+		digest := sha256.Sum256([]byte(idemKey))
+		opID = fmt.Sprintf("op-%s-%s-idem-%x", kind, machineID, digest[:8])
+	}
 	req := fmt.Sprintf(`{"machine_id":%q,"execution_id":%q}`, machineID, m.CurrentExecutionID)
 	op, err := a.store.EnqueueLifecycle(r.Context(), project, machineID,
 		m.CurrentExecutionID, opID, m.Generation, kind, []byte(req))
 	if err != nil {
+		if errors.Is(err, store.ErrRequestConflict) {
+			writeErr(w, 409, err.Error())
+			return
+		}
 		writeInternalErr(w, r, err)
 		return
 	}

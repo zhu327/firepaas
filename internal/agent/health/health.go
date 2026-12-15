@@ -436,8 +436,19 @@ func policyTimeout(p *healthcheck.Policy) time.Duration {
 const probeTimeout = 30 * time.Second
 
 // sharedHTTPClient 返回探针共享 HTTP 客户端基（Timeout 硬上限统一一处）。
+// 探针目标是 guest 内的 endpoint（IP 字面量）：禁用重定向跟随与环境代理，
+// 否则恶意 guest 以 302 指向宿主/元数据端点时，agent 会在 root netns
+// 代为请求（SSRF oracle）。ErrUseLastResponse 让 3xx 按真实状态码判探针。
 func sharedHTTPClient() *http.Client {
-	return &http.Client{Timeout: probeTimeout}
+	return &http.Client{
+		Timeout: probeTimeout,
+		Transport: &http.Transport{
+			Proxy: nil,
+		},
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 // endpointFor 合并 checkHTTP/checkTCP 的前置守卫：实例无网络地址直接

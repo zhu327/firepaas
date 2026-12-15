@@ -475,10 +475,14 @@ func (c *Controller) enqueueAppMachineCreate(
 ) error {
 	machineID := fmt.Sprintf("%s-r%d-g%d", app.ID, ordinal, dep.Generation)
 	executionID := "exec-" + id.New()
-	if existing, err := c.store.GetMachine(ctx, machineID); err == nil && existing != nil {
-		if existing.DesiredState != "DELETED" && existing.CurrentExecutionID != "" {
-			executionID = existing.CurrentExecutionID
-		}
+	// 查询失败不得按“无存量行”mint 新 execution：存活行还持旧 execution
+	// 时换新代会让在途 create/observed 与行内 fence 脱钩。失败返回 err 回队。
+	existing, err := c.store.GetMachine(ctx, machineID)
+	if err != nil {
+		return fmt.Errorf("get machine for create enqueue: %w", err)
+	}
+	if existing != nil && existing.DesiredState != "DELETED" && existing.CurrentExecutionID != "" {
+		executionID = existing.CurrentExecutionID
 	}
 
 	spec := &pb.MachineSpec{
@@ -502,26 +506,10 @@ func (c *Controller) enqueueAppMachineCreate(
 			spec.Placement = &p
 		}
 	}
-	if len(dep.HealthCheck) > 0 && string(dep.HealthCheck) != "null" {
-		var h pb.HealthCheckSpec
-		if err := protojson.Unmarshal(dep.HealthCheck, &h); err == nil {
-			spec.HealthCheck = &h
-		}
-	}
 	// v1.3-A（ADR-0027）：egress policy 随 deployment 固化；nil = 历史
 	// CIDR-only 语义。policy_generation 已等于 deployment generation。
-	if len(dep.EgressPolicy) > 0 && string(dep.EgressPolicy) != "null" {
-		var ep pb.EgressPolicySpec
-		if err := protojson.Unmarshal(dep.EgressPolicy, &ep); err != nil {
-			return fmt.Errorf("decode deployment egress policy: %w", err)
-		}
-		if err := agentv1.ValidateEgressPolicy(&ep); err != nil {
-			return fmt.Errorf("validate deployment egress policy: %w", err)
-		}
-		if spec.Network == nil {
-			spec.Network = &pb.NetworkSpec{}
-		}
-		spec.Network.Egress = &ep
+	if err := applyDeploymentHealthEgress(dep, spec); err != nil {
+		return err
 	}
 
 	req := &pb.CreateMachineRequest{
@@ -582,9 +570,15 @@ func (c *Controller) enqueueUserDelete(ctx context.Context, m store.Machine, rea
 	if err != nil {
 		return err
 	}
+	// 项目归因：查询失败 fail-closed 回队（不得记到 "dev" 租户）；确证 app
+	// 行不存在才允许回退（删除收敛路径，project 仅归因不影响删除本身）。
+	pgApp, gerr := c.store.GetApp(ctx, m.AppID)
+	if gerr != nil {
+		return fmt.Errorf("resolve project for delete enqueue: %w", gerr)
+	}
 	project := "dev"
-	if pg, err := c.store.GetApp(ctx, m.AppID); err == nil && pg != nil {
-		project = pg.ProjectID
+	if pgApp != nil {
+		project = pgApp.ProjectID
 	}
 	op, err := c.store.EnqueueDelete(ctx, project, m.ID, m.CurrentExecutionID,
 		opID, m.Generation, raw)
@@ -679,6 +673,42 @@ func applyDeploymentSpecExtras(dep *store.Deployment, spec *pb.MachineSpec) {
 		// 单 service 声明（新 API）：主端口即该 service 端口。
 		spec.Network.IngressPort = uint64(dep.Services[0].InternalPort)
 	}
+}
+
+// applyDeploymentHealthEgress 把 deployment 的 health_check / egress_policy
+// 翻译进 MachineSpec（create/recreate/restart 共用：漏任意一条路径都会让
+// 换代副本永久丢失探针或 egress 策略）。两项独立应用，首个错误返回。
+func applyDeploymentHealthEgress(dep *store.Deployment, spec *pb.MachineSpec) error {
+	if dep == nil || spec == nil {
+		return nil
+	}
+	var firstErr error
+	if len(dep.HealthCheck) > 0 && string(dep.HealthCheck) != "null" {
+		var h pb.HealthCheckSpec
+		if err := protojson.Unmarshal(dep.HealthCheck, &h); err != nil {
+			firstErr = fmt.Errorf("decode deployment health check: %w", err)
+		} else {
+			spec.HealthCheck = &h
+		}
+	}
+	if len(dep.EgressPolicy) > 0 && string(dep.EgressPolicy) != "null" {
+		var ep pb.EgressPolicySpec
+		if err := protojson.Unmarshal(dep.EgressPolicy, &ep); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("decode deployment egress policy: %w", err)
+			}
+		} else if err := agentv1.ValidateEgressPolicy(&ep); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("validate deployment egress policy: %w", err)
+			}
+		} else {
+			if spec.Network == nil {
+				spec.Network = &pb.NetworkSpec{}
+			}
+			spec.Network.Egress = &ep
+		}
+	}
+	return firstErr
 }
 
 func filterMachines(ms []store.Machine, keep func(store.Machine) bool) []store.Machine {

@@ -267,7 +267,13 @@ func (c *Controller) publishGauges(ctx context.Context, views []nodeView, machin
 // processAgentMachine：agent 视角 → PG（orphan/旧 execution/正常 observed）。
 func (c *Controller) processAgentMachine(ctx context.Context, m *pb.Machine, v nodeView) {
 	pg, err := c.store.GetMachine(ctx, m.MachineId)
-	if err != nil || pg == nil {
+	if err != nil {
+		// 查询失败（PG 抖动/超时）≠ 机器不存在：本轮跳过，下一轮
+		// reconcile 重新观测再判，绝不能据此把存活 VM 当 orphan 删除。
+		c.controllerStoreError("get_machine_for_agent_obs", err, "machine_id", m.MachineId)
+		return
+	}
+	if pg == nil {
 		// R6：agent 有、PG 无 → orphan delete。
 		project := "dev"
 		if m.GetSpec() != nil && m.GetSpec().ProjectId != "" {
@@ -832,33 +838,30 @@ func (c *Controller) recreateMachine(ctx context.Context, m store.Machine, bump 
 			req.Spec.Placement = &pl
 		}
 	}
-	// v1.1（ADR-0017/0022）：还原 deployment 固化的 auto_standby/services
-	//（R3/evacuate 重建与首次 create 共用同一请求体派生路径，幂等链路一致）。
-	if dep, derr := c.store.GetDeployment(ctx, m.DeploymentID); derr == nil && dep != nil {
-		applyDeploymentSpecExtras(dep, req.Spec)
-		// 同源还原 health_check / egress：首次 create（enqueueAppMachineCreate）
-		// 会携带，重建路径漏掉会让重试/换代副本永久丢失探针（readiness 恒
-		// UNCONFIGURED，不达 READY 门控）与 egress 策略——真机 G2c 验收
-		// 抓到（agent 重启后 recreate 的 dns-* 机器探针全丢）。
-		if len(dep.HealthCheck) > 0 && string(dep.HealthCheck) != "null" {
-			var h pb.HealthCheckSpec
-			if err := protojson.Unmarshal(dep.HealthCheck, &h); err == nil {
-				req.Spec.HealthCheck = &h
-			}
+	// v1.1（ADR-0017/0022）：还原 deployment 固化的 auto_standby/services 与
+	// health_check/egress（R3/evacuate 重建与首次 create 共用派生路径）。
+	// DeploymentID 非空时查询失败必须 fail-closed 本轮放弃，避免 PG 抖动导致
+	// 重建副本静默丢失 egress（DENY_ALL fail-open）与探针。
+	if m.DeploymentID != "" {
+		dep, derr := c.store.GetDeployment(ctx, m.DeploymentID)
+		if derr != nil {
+			slog.Error("resolve recreate deployment", "machine_id", m.ID, "deployment_id", m.DeploymentID, "error", derr)
+			return
 		}
-		if len(dep.EgressPolicy) > 0 && string(dep.EgressPolicy) != "null" {
-			var ep pb.EgressPolicySpec
-			if err := protojson.Unmarshal(dep.EgressPolicy, &ep); err == nil {
-				if req.Spec.Network == nil {
-					req.Spec.Network = &pb.NetworkSpec{}
-				}
-				req.Spec.Network.Egress = &ep
+		if dep != nil {
+			applyDeploymentSpecExtras(dep, req.Spec)
+			if err := applyDeploymentHealthEgress(dep, req.Spec); err != nil {
+				slog.Error("apply deployment health/egress on recreate", "machine_id", m.ID, "error", err)
+				return
 			}
 		}
 	}
 	project, err := c.store.ProjectForApp(ctx, m.AppID)
 	if err != nil || project == "" {
-		project = "dev"
+		// 项目解析失败不得回退 "dev" 记账（错租户配额/归因）：本轮放弃，
+		// 下一轮 reconcile 重试（fail closed）。
+		slog.Error("resolve recreate project", "machine_id", m.ID, "error", err)
+		return
 	}
 	req.Spec.ProjectId = project
 
@@ -984,9 +987,19 @@ func (c *Controller) enqueueDelete(
 	if err != nil {
 		return err
 	}
+	// 项目归因：查询失败回队重试（不得误记 "dev"）；机器行确证不存在时
+	// 保持默认归因（orphan reap 路径，project 仅归因不影响删除本身）。
 	project := "dev"
-	if pg, err := c.store.GetMachine(ctx, machineID); err == nil && pg != nil {
-		if p, err := c.store.ProjectForApp(ctx, pg.AppID); err == nil && p != "" {
+	pg, gerr := c.store.GetMachine(ctx, machineID)
+	if gerr != nil {
+		return fmt.Errorf("resolve project for reap enqueue: %w", gerr)
+	}
+	if pg != nil {
+		p, perr := c.store.ProjectForApp(ctx, pg.AppID)
+		if perr != nil {
+			return fmt.Errorf("resolve project for reap enqueue: %w", perr)
+		}
+		if p != "" {
 			project = p
 		}
 	}
@@ -1211,6 +1224,12 @@ func (c *Controller) restartMachine(ctx context.Context, m store.Machine) {
 		return
 	}
 	applyDeploymentSpecExtras(dep, req.Spec)
+	// restart 与 create/recreate 共用 health/egress 还原；解码失败不入队
+	// （无策略重启会让 deny_all egress 在换代后静默失效）。
+	if err := applyDeploymentHealthEgress(dep, req.Spec); err != nil {
+		slog.Error("apply deployment health/egress on restart", "machine_id", m.ID, "error", err)
+		return
+	}
 	project, err := c.store.ProjectForApp(ctx, m.AppID)
 	if err != nil || project == "" {
 		slog.Error("resolve restart project", "machine_id", m.ID, "error", err)
