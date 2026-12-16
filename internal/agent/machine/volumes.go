@@ -54,7 +54,7 @@ type volumeAttacher interface {
 		req instances.AttachVolumeRequest,
 	) (*instances.Instance, error)
 	DetachVolume(ctx context.Context, id string, volumeID string) (*instances.Instance, error)
-	StopInstance(ctx context.Context, id string) (*instances.Instance, error)
+	StopInstance(ctx context.Context, id string, req instances.StopInstanceRequest) (*instances.Instance, error)
 	StartInstance(ctx context.Context, id string, req instances.StartInstanceRequest) (*instances.Instance, error)
 }
 
@@ -550,7 +550,7 @@ func (a *Adapter) coldMutateVolumeWithInstance(
 		return nil, fmt.Errorf("volume cold restart requires running or stopped instance, got %s", inst.State)
 	}
 	if wasRunning {
-		if _, err := at.StopInstance(ctx, inst.Id); err != nil {
+		if _, err := at.StopInstance(ctx, inst.Id, instances.StopInstanceRequest{}); err != nil {
 			return nil, fmt.Errorf("stop before volume change: %w", err)
 		}
 	}
@@ -579,7 +579,7 @@ func (a *Adapter) coldMutateVolumeWithInstance(
 	// Restore both the original attachment set and the source running state.
 	compCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	_, stopErr := at.StopInstance(compCtx, inst.Id) // idempotent if start never launched
+	_, stopErr := at.StopInstance(compCtx, inst.Id, instances.StopInstanceRequest{}) // idempotent if start never launched
 	rollbackErr := rollback(compCtx, inst.Id)
 	_, restartErr := a.startAndReattachSlot(compCtx, at, machineID, inst.Id)
 	return nil, errors.Join(fmt.Errorf("restart after volume change: %w", startErr),

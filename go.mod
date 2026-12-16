@@ -1,6 +1,6 @@
 module github.com/zhu327/firepaas
 
-go 1.25.4
+go 1.26.10
 
 require (
 	github.com/c2h5oh/datasize v0.0.0-20231215233829-aa82cc1e6500
@@ -28,6 +28,7 @@ require (
 
 require (
 	github.com/AdaLogics/go-fuzz-headers v0.0.0-20240806141605-e8a1dd7889d6 // indirect
+	github.com/Code-Hex/vz/v4 v4.0.0-20261028120916-787f319dcf12 // indirect
 	github.com/apex/log v1.9.0 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/blang/semver/v4 v4.0.0 // indirect
@@ -41,10 +42,12 @@ require (
 	github.com/docker/distribution v2.8.3+incompatible // indirect
 	github.com/docker/docker-credential-helpers v0.9.3 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
+	github.com/ebitengine/purego v0.11.2 // indirect
 	github.com/fatih/structs v1.1.0 // indirect
 	github.com/fsnotify/fsnotify v1.9.0 // indirect
 	github.com/getkin/kin-openapi v0.133.0 // indirect
 	github.com/go-chi/chi/v5 v5.3.0 // indirect
+	github.com/go-jose/go-jose/v4 v4.1.5 // indirect
 	github.com/go-logr/logr v1.4.3 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/go-openapi/jsonpointer v0.21.0 // indirect
@@ -59,7 +62,7 @@ require (
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
 	github.com/jackc/puddle/v2 v2.2.2 // indirect
 	github.com/josharian/intern v1.0.0 // indirect
-	github.com/klauspost/compress v1.18.0 // indirect
+	github.com/klauspost/compress v1.18.7 // indirect
 	github.com/klauspost/pgzip v1.2.6 // indirect
 	github.com/knadh/koanf/maps v0.1.2 // indirect
 	github.com/knadh/koanf/parsers/yaml v1.1.0 // indirect
@@ -76,6 +79,7 @@ require (
 	github.com/mohae/deepcopy v0.0.0-20170929034955-c48cc78d4826 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/nrednav/cuid2 v1.1.0 // indirect
+	github.com/oapi-codegen/nethttp-middleware v1.1.2 // indirect
 	github.com/oasdiff/yaml v0.0.0-20250309154309-f31be36b4037 // indirect
 	github.com/oasdiff/yaml3 v0.0.0-20250309153720-d2182401db90 // indirect
 	github.com/opencontainers/go-digest v1.0.0 // indirect
@@ -120,8 +124,9 @@ require (
 )
 
 // hypeman：firepaas 依赖的 lib 扩展（quarantine/integrity/snapshot artifact 等）
-// 发布在公开 fork 的 firepaas-lib 分支 tag v0.4.2-firepaas（已合并上游 main）；
+// 发布在公开 fork 的 firepaas-lib 分支 tag v0.5.0-firepaas（已合并上游 main/v0.5.0）；
 // 该系列 tag 提交了 go:embed 必需的 firecracker/guest-agent/init 二进制，可远程
-// 作为 module 消费（v0.4.1 起 IPv6Address/GuestIP6 等中间层 API 已入 tag，本地 replace 摘除）。
+// 作为 module 消费（v0.4.1 起 IPv6Address/GuestIP6 等中间层 API 已入 tag，本地 replace 摘除；
+// v0.5.0-firepaas 合并上游 v0.5.0，包含 Firecracker v1.17.0、guest kernel 3.3 与内容寻址镜像存储）。
 // 上游 kernel/hypeman 发布包含所需 API 的正式 tag 后，可切换 require 并删除本 replace。
-replace github.com/kernel/hypeman => github.com/zhu327/hypeman v0.4.2-firepaas
+replace github.com/kernel/hypeman => github.com/zhu327/hypeman v0.5.0-firepaas

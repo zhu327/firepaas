@@ -13,7 +13,7 @@ port: 4973
 
 hypervisor:
   default: firecracker
-  # 嵌入 firecracker v1.14.2（hypeman Makefile 固定版本）；本机不设外部覆盖。
+  # 嵌入 firecracker v1.17.0（fork 默认版本，另含 v1.14.2/v1.16.1 兼容旧快照）；本机不设外部覆盖。
   # firecracker_binary_path: /usr/local/bin/firecracker
   memory:
     enabled: false

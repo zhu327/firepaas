@@ -39,7 +39,7 @@ jobs:
 
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
-          go-version: "1.25"
+          go-version: "1.26.10"
 
       - name: Build + vet
         run: |
@@ -112,7 +112,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
-          go-version: "1.25"
+          go-version: "1.26.10"
       - name: go test -race
         env:
           FIREPAAS_TEST_POSTGRES: "postgres://firepaas:firepaas@127.0.0.1:5432/firepaas?sslmode=disable"
@@ -129,7 +129,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
-          go-version: "1.25"
+          go-version: "1.26.10"
       - name: golangci-lint
         run: |
           curl -sSfL -o /tmp/golangci-lint.tar.gz \
@@ -150,7 +150,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
-          go-version: "1.25"
+          go-version: "1.26.10"
       - name: govulncheck
         run: GOWORK=off go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
 
@@ -227,7 +227,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
-          go-version: "1.25"
+          go-version: "1.26.10"
       - name: Install protoc + plugins
         run: bash scripts/lab/install-protoc.sh
       - name: Regenerate and diff
@@ -247,7 +247,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
-          go-version: "1.25"
+          go-version: "1.26.10"
       - name: Build release binaries
         env:
           GOWORK: "off"

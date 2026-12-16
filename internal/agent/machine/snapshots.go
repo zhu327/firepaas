@@ -28,7 +28,7 @@ type snapshotProvider interface {
 	ListSnapshots(ctx context.Context, filter *instances.ListSnapshotsFilter) ([]instances.Snapshot, error)
 	GetSnapshot(ctx context.Context, snapshotID string) (*instances.Snapshot, error)
 	DeleteSnapshot(ctx context.Context, snapshotID string) error
-	StopInstance(ctx context.Context, id string) (*instances.Instance, error)
+	StopInstance(ctx context.Context, id string, req instances.StopInstanceRequest) (*instances.Instance, error)
 	StartInstance(ctx context.Context, id string, req instances.StartInstanceRequest) (*instances.Instance, error)
 	ForkSnapshot(ctx context.Context, snapshotID string, req instances.ForkSnapshotRequest) (*instances.Instance, error)
 	RestoreSnapshot(
@@ -345,7 +345,7 @@ func (a *Adapter) RestoreSnapshot(
 	targetTags[tagExecution] = req.GetExecutionId()
 	targetTags[tagGeneration] = strconv.FormatUint(req.GetGeneration(), 10)
 	if inst.State == instances.StateRunning || inst.State == instances.StateInitializing {
-		if _, err := sp.StopInstance(ctx, inst.Id); err != nil {
+		if _, err := sp.StopInstance(ctx, inst.Id, instances.StopInstanceRequest{}); err != nil {
 			return nil, "", "", fmt.Errorf("stop old execution before restore: %w", err)
 		}
 	}
@@ -376,7 +376,7 @@ func (a *Adapter) RestoreSnapshot(
 	restored.Tags[tagGeneration] = strconv.FormatUint(req.GetGeneration(), 10)
 	if err := a.reattachSlot(ctx, req.GetMachineId(), restored); err != nil {
 		cleanupCtx := context.WithoutCancel(ctx)
-		_, stopErr := sp.StopInstance(cleanupCtx, restored.Id)
+		_, stopErr := sp.StopInstance(cleanupCtx, restored.Id, instances.StopInstanceRequest{})
 		var releaseErr error
 		if a.network != nil {
 			releaseErr = a.network.DetachNetns(cleanupCtx, req.GetMachineId())

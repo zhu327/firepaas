@@ -6,9 +6,9 @@
 # cap_add = ["NET_BIND_SERVICE"]（非 root 绑定特权端口的内核能力，不放宽
 # 其它权限）。若某环境无法授予该能力，退回 task user = "root" 并重新评审。
 #
-# 本地可用 --build-arg GOLANG_IMAGE=<mirror>/golang:1.25 覆盖构建基座；
+# 本地可用 --build-arg GOLANG_IMAGE=<mirror>/golang:1.26 覆盖构建基座；
 # CI 使用下方默认的版本钉扎官方镜像。
-ARG GOLANG_IMAGE=golang:1.25.4-bookworm
+ARG GOLANG_IMAGE=golang:1.26.10-bookworm
 
 FROM ${GOLANG_IMAGE} AS build
 WORKDIR /src

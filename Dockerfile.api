@@ -5,9 +5,9 @@
 # agentd 不走镜像（iac/nomad/agent.hcl 为 raw_exec）：agent 需要宿主 root、
 # cgroup v2 写入与 netns/TAP 操作，容器化反而模糊权限边界，保持二进制交付。
 #
-# 本地可用 --build-arg GOLANG_IMAGE=<mirror>/golang:1.25 覆盖构建基座
+# 本地可用 --build-arg GOLANG_IMAGE=<mirror>/golang:1.26 覆盖构建基座
 # （离线/镜像站环境）；CI 使用下方默认的版本钉扎官方镜像。
-ARG GOLANG_IMAGE=golang:1.25.4-bookworm
+ARG GOLANG_IMAGE=golang:1.26.10-bookworm
 
 FROM ${GOLANG_IMAGE} AS build
 WORKDIR /src

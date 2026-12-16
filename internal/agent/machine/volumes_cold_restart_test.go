@@ -20,7 +20,7 @@ type coldVolumeInstances struct {
 	startFails int
 }
 
-func (f *coldVolumeInstances) StopInstance(_ context.Context, id string) (*instances.Instance, error) {
+func (f *coldVolumeInstances) StopInstance(_ context.Context, id string, _ instances.StopInstanceRequest) (*instances.Instance, error) {
 	f.calls = append(f.calls, "stop")
 	if f.created == nil || f.created.Id != id {
 		return nil, instances.ErrNotFound

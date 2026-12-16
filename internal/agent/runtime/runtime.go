@@ -84,7 +84,7 @@ func Assemble(cfg *config.Config) (*Set, error) {
 		MaxOverlaySize:       int64(maxOverlaySize),
 		MaxMemoryPerInstance: maxMemoryPerInstance,
 	}
-	instanceMgr, err := instances.NewManagerWithConfigE(
+	instanceMgr := instances.NewManagerWithConfig(
 		p,
 		imageMgr,
 		systemMgr,
@@ -98,9 +98,6 @@ func Assemble(cfg *config.Config) (*Set, error) {
 		meter,
 		tracer,
 	)
-	if err != nil {
-		return nil, fmt.Errorf("instance manager: %w", err)
-	}
 
 	return &Set{
 		Paths:     p,

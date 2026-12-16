@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # LAYER: l1-base  PREREQ: network  DESTRUCTIVE: no  FROZEN: no
-# 构建 hypeman 二进制（嵌入 Cloud Hypervisor / Firecracker v1.14.2 / Caddy v2.10.2）。
+# 构建 hypeman 二进制（嵌入 Cloud Hypervisor v49.0/v51.1/v51.2 / Firecracker v1.14.2/v1.16.1/v1.17.0 / Caddy v2.10.2）。
 # 本机无 make/gcc，本脚本等价执行 hypeman Makefile 的 build-linux（当前架构），
 # 全程 CGO_ENABLED=0。产物复制到 $LAB_ROOT/bin/hypeman。
 # 用法: bash scripts/lab/build-hypeman.sh
@@ -11,9 +11,9 @@ source "$HERE/env.sh"
 
 SRC="${HYPEMAN_SRC:-$HOME/Learn/hypeman}"
 BIN="$SRC/bin"
-CH_VERSION_OLD="v49.0"
-CH_VERSION_NEW="v51.1"
-FC_VERSION="v1.14.2"
+CH_VERSIONS="v49.0 v51.1 v51.2"
+FC_VERSIONS="v1.14.2 v1.16.1 v1.17.0"
+FC_VERSION="v1.17.0"
 CADDY_VERSION="v2.10.2"
 
 export CGO_ENABLED=0
@@ -22,7 +22,7 @@ export GOTOOLCHAIN=local
 mkdir -p "$BIN"
 
 echo "==> Cloud Hypervisor embedded binaries"
-for ver in "$CH_VERSION_OLD" "$CH_VERSION_NEW"; do
+for ver in $CH_VERSIONS; do
   mkdir -p "$SRC/lib/vmm/binaries/cloud-hypervisor/$ver/x86_64" \
            "$SRC/lib/vmm/binaries/cloud-hypervisor/$ver/aarch64"
   if [[ ! -s "$SRC/lib/vmm/binaries/cloud-hypervisor/$ver/x86_64/cloud-hypervisor" ]]; then
@@ -37,19 +37,20 @@ for ver in "$CH_VERSION_OLD" "$CH_VERSION_NEW"; do
   fi
 done
 
-echo "==> Firecracker $FC_VERSION embedded binaries"
-FC_DIR="$SRC/lib/hypervisor/firecracker/binaries/firecracker/$FC_VERSION"
-mkdir -p "$FC_DIR/x86_64" "$FC_DIR/aarch64"
-if [[ ! -s "$FC_DIR/x86_64/firecracker" ]]; then
-  curl -fsSL "https://github.com/firecracker-microvm/firecracker/releases/download/$FC_VERSION/firecracker-$FC_VERSION-x86_64.tgz" \
-    | tar -xzO "release-$FC_VERSION-x86_64/firecracker-$FC_VERSION-x86_64" > "$FC_DIR/x86_64/firecracker"
-  chmod +x "$FC_DIR/x86_64/firecracker"
-fi
-if [[ ! -s "$FC_DIR/aarch64/firecracker" ]]; then
-  curl -fsSL "https://github.com/firecracker-microvm/firecracker/releases/download/$FC_VERSION/firecracker-$FC_VERSION-aarch64.tgz" \
-    | tar -xzO "release-$FC_VERSION-aarch64/firecracker-$FC_VERSION-aarch64" > "$FC_DIR/aarch64/firecracker"
-  chmod +x "$FC_DIR/aarch64/firecracker"
-fi
+echo "==> Firecracker $FC_VERSIONS embedded binaries"
+for FC_VER in $FC_VERSIONS; do
+  FC_DIR="$SRC/lib/hypervisor/firecracker/binaries/firecracker/$FC_VER"
+  for FC_ARCH in x86_64 aarch64; do
+    mkdir -p "$FC_DIR/$FC_ARCH"
+    for FC_BIN in firecracker jailer; do
+      if [[ ! -s "$FC_DIR/$FC_ARCH/$FC_BIN" ]]; then
+        curl -fsSL "https://github.com/firecracker-microvm/firecracker/releases/download/$FC_VER/firecracker-$FC_VER-$FC_ARCH.tgz" \
+          | tar -xzO "release-$FC_VER-$FC_ARCH/$FC_BIN-$FC_VER-$FC_ARCH" > "$FC_DIR/$FC_ARCH/$FC_BIN"
+        chmod +x "$FC_DIR/$FC_ARCH/$FC_BIN"
+      fi
+    done
+  done
+done
 
 echo "==> Caddy $CADDY_VERSION（当前架构，cloudflare DNS 插件）"
 CADDY_DIR="$SRC/lib/ingress/binaries/caddy/$CADDY_VERSION/x86_64"
@@ -69,9 +70,8 @@ echo "==> guest init / guest-agent"
 ( cd "$SRC/lib/system/guest_agent" && GOOS=linux go build -ldflags="-s -w" -o guest-agent . )
 ( cd "$SRC/lib/system/init" && GOOS=linux go build -ldflags="-s -w" -o init . )
 
-echo "==> go build hypeman + uffd-pager + token tool"
+echo "==> go build hypeman + token tool"
 ( cd "$SRC" && go build -tags containers_image_openpgp -o "$BIN/hypeman" ./cmd/api )
-( cd "$SRC" && go build -o "$BIN/hypeman-uffd-pager" ./cmd/uffd-pager )
 ( cd "$SRC" && go build -o "$BIN/hypeman-token" ./cmd/gen-jwt )
 
 cp -f "$BIN/hypeman" "$LAB_ROOT/bin/hypeman"
@@ -93,7 +93,7 @@ echo "==> provenance"
   echo "built_at: $(date -Is)"
   echo "hypeman_git_sha: $(git -C "$SRC" rev-parse HEAD)"
   echo "go_version: $(go version)"
-  echo "firecracker: $FC_VERSION"
+  echo "firecracker: $FC_VERSION (embedded: $FC_VERSIONS)"
   echo "caddy: $CADDY_VERSION"
   echo "binary: $LAB_ROOT/bin/hypeman"
 } | tee "$LAB_ROOT/bin/hypeman.provenance" >/dev/null

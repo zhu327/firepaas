@@ -39,7 +39,7 @@ func (f *inventoryFake) GetSnapshot(context.Context, string) (*instances.Snapsho
 
 func (f *inventoryFake) DeleteSnapshot(context.Context, string) error { return nil }
 
-func (f *inventoryFake) StopInstance(_ context.Context, _ string) (*instances.Instance, error) {
+func (f *inventoryFake) StopInstance(_ context.Context, _ string, _ instances.StopInstanceRequest) (*instances.Instance, error) {
 	return nil, instances.ErrNotSupported
 }
 

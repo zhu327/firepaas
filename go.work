@@ -1,4 +1,4 @@
-go 1.25.4
+go 1.26.10
 
 // Local development can use the root module directly. To test an unpublished
 // hypeman change, developers may create a local go.work.local outside version

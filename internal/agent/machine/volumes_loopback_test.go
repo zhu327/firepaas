@@ -75,7 +75,7 @@ func (v *loopbackInstances) DetachVolume(context.Context, string, string) (*inst
 	return nil, instances.ErrNotSupported
 }
 
-func (v *loopbackInstances) StopInstance(context.Context, string) (*instances.Instance, error) {
+func (v *loopbackInstances) StopInstance(context.Context, string, instances.StopInstanceRequest) (*instances.Instance, error) {
 	return nil, instances.ErrNotSupported
 }
 

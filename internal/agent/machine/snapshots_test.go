@@ -72,7 +72,7 @@ func (f *restoreSnapshotFake) GetSnapshot(context.Context, string) (*instances.S
 	return nil, instances.ErrNotFound
 }
 func (f *restoreSnapshotFake) DeleteSnapshot(context.Context, string) error { return nil }
-func (f *restoreSnapshotFake) StopInstance(_ context.Context, _ string) (*instances.Instance, error) {
+func (f *restoreSnapshotFake) StopInstance(_ context.Context, _ string, _ instances.StopInstanceRequest) (*instances.Instance, error) {
 	f.stopped++
 	if f.got == nil {
 		return &instances.Instance{
